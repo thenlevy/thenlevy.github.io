@@ -15,27 +15,13 @@ Postgres features a _lock-free_ concurrency mechanism: It allows concurrent quer
 It achives this by using a concurrency method called _MVCC_ (for [multiversion concurrency control](https://www.postgresql.org/docs/current/mvcc-intro.html)): several versions of the same row coexist, and a given transaction only sees the versions that were committed before it started.
 
 We will dive into the details of how MVCC works in future posts. For now, we only need to understand that what is stored in a page are _row versions_, also called _tuples_.
-
-It does so by never changing a row in place: an `UPDATE` writes a new version of the row next to the old one, and a `DELETE` only marks the current version as deleted.
-Each query then sees the table as it was when the query started, and ignores the versions written since.
-This is _MVCC_, for [multiversion concurrency control](https://www.postgresql.org/docs/current/mvcc-intro.html).
-
-MVCC is why we need two words where one seemed to be enough.
-A _row_ is what a query returns.
-A _tuple_ is one stored version of a row, at a fixed place in a page.
-Old versions stay in the page until they are cleaned up, so a page can hold more tuples than the table has rows.
-
-In this post, every table is filled by inserts that committed and is never modified afterwards, so each tuple is exactly one row.
-Telling the tuples that are still rows from the others is the job of the next post.
-
-A note on vocabulary: Postgres's source code says "tuple" or "heap tuple", and its documentation often says "row version".
-The pages that hold the tuples of a table are called its _heap_.
+In this post we write a version of bonsai that can only handle scenario where only one version of each row exist. We will progressively lift this restriction in the later posts as we go into the details of how MVCC works and implement it in bonsai.
 
 # A page at a glance
 
 The previous post gave [the layout of a page]({{< relref "/posts/bonzai_1#anatomy-of-a-page-pr-1" >}}): a header, an array of line pointers that grows forward, and tuples that are added from the end of the page.
 Postgres designates a tuple by its _TID_ (tuple identifier), a pair of numbers such as `(0,2)`: a block number, then the number of a line pointer in the page of that block, counting from 1.
-Here is where the TID `(0,2)` leads in the only page of our table `t`, which has three line pointers (`lp`) and three tuples:
+Here is where the TID `(0,2)` leads in the only page of `t2`, which has three line pointers (`lp`) and three tuples:
 
 ```text
                     TID (0,2): block number 0, line pointer number 2
@@ -60,28 +46,45 @@ A page is read in three steps, which are the next three sections of this post:
 
 [Scanning a table](#scanning-a-table-pr-3) is then a loop over the pages of the table, and over the line pointers of each page.
 
-# Line pointers and TIDs ([PR #3](https://github.com/thenlevy/bonzai/pull/3))
+# Line pointers and TIDs
 
 ## The line pointer array
 
-Let's go back to the page of the table `t` of our walkthrough, whose hexdump started like this:
+Let's introduce a new table, `t2`, which adds a non-nullable column to the table of the previous post.
+This will later allow us to illustrate how tupple headers encodes the information required to handle nullable columns.
 
-```text
-00000000  00 00 00 00 a8 42 b6 01  1b 34 00 00 24 00 70 1f  |.....B...4..$.p.|
-00000010  00 20 04 20 00 00 00 00  d0 9f 5c 00 a0 9f 5e 00  |. . ......\...^.|
-00000020  70 9f 5a 00 00 00 00 00  00 00 00 00 00 00 00 00  |p.Z.............|
+```sql
+CREATE TABLE t2 (
+    id int8 GENERATED ALWAYS AS IDENTITY,
+    payload text,
+    non_null_payload text NOT NULL
+);
+INSERT INTO t2 (payload, non_null_payload) VALUES
+    ('Hello, World!', 'short'),
+    (NULL, 'after a NULL'),
+    ('ab', repeat('x', 200));
+CHECKPOINT;
 ```
 
-After the 24-byte header come the 12 bytes that we called "three line pointers": `d0 9f 5c 00`, `a0 9f 5e 00` and `70 9f 5a 00`.
+Let's now look at the first lines of a hexdump of `t2`:
+
+```text
+00000000  00 00 00 00 40 4d b8 01  14 88 00 00 24 00 a8 1e  |....@M......$...|
+00000010  00 20 04 20 00 00 00 00  c8 9f 68 00 98 9f 5a 00  |. . ......h...Z.|
+00000020  a8 9e e0 01 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+```
+
+The first 24 bytes are the header, which we learned to read in the previous post.
+The bytes that follow, up to `pd_lower`, are the line pointer array: There are three line pointers: `c8 9f 68 00`, `98 9f 5a 00` and `a8 9e e0 01`.
 Postgres can decode them for us, with the `heap_page_items` function of the [`pageinspect`](https://www.postgresql.org/docs/current/pageinspect.html) extension (installed with `CREATE EXTENSION pageinspect;`):
 
 ```text
-bonzai=# SELECT lp, lp_off, lp_flags, lp_len FROM heap_page_items(get_raw_page('t', 0));
+bonzai=# SELECT lp, lp_off, lp_flags, lp_len FROM heap_page_items(get_raw_page('t2', 0));
  lp | lp_off | lp_flags | lp_len
 ----+--------+----------+--------
-  1 |   8144 |        1 |     46
-  2 |   8096 |        1 |     47
-  3 |   8048 |        1 |     45
+  1 |   8136 |        1 |     52
+  2 |   8088 |        1 |     45
+  3 |   7848 |        1 |    240
 (3 rows)
 ```
 
@@ -97,21 +100,21 @@ typedef struct ItemIdData
 ```
 
 C leaves the order of bit fields to the compiler, and on a little-endian machine, GCC and Clang fill the integer from its lowest bit: `lp_off` ends up in the low 15 bits.
-Read as a little-endian integer, our first line pointer `d0 9f 5c 00` is `0x005c9fd0`:
+Read as a little-endian integer, our first line pointer `c8 9f 68 00` is `0x00689fc8`:
 
 ```text
  lp_len (15 bits)   lp_flags (2 bits)   lp_off (15 bits)
- 000000000101110           01           001111111010000
-       = 46               = 1               = 8144
+ 000000000110100           01           001111111001000
+       = 52               = 1               = 8136
 ```
 
 The three of them decode to what `pageinspect` printed:
 
 | Line pointer | Bytes         | As an integer | `lp_off`        | `lp_flags` | `lp_len` |
 | -----------: | ------------- | ------------- | --------------- | ---------: | -------: |
-|            1 | `d0 9f 5c 00` | `0x005c9fd0`  | 8144 (`0x1fd0`) |          1 |       46 |
-|            2 | `a0 9f 5e 00` | `0x005e9fa0`  | 8096 (`0x1fa0`) |          1 |       47 |
-|            3 | `70 9f 5a 00` | `0x005a9f70`  | 8048 (`0x1f70`) |          1 |       45 |
+|            1 | `c8 9f 68 00` | `0x00689fc8`  | 8136 (`0x1fc8`) |          1 |       52 |
+|            2 | `98 9f 5a 00` | `0x005a9f98`  | 8088 (`0x1f98`) |          1 |       45 |
+|            3 | `a8 9e e0 01` | `0x01e09ea8`  | 7848 (`0x1ea8`) |          1 |      240 |
 
 In a few words:
 
@@ -119,67 +122,32 @@ In a few words:
 - `lp_len` is the length of the tuple, in bytes.
 - `lp_flags` is the state of the line pointer. 1 means that it points to a tuple, and we will meet the other states [below](#the-four-states-of-a-line-pointer).
 
-These numbers fit with the header we decoded in the previous post: the three line pointers end at 24 + 3 × 4 = 36, which is `pd_lower`, and the lowest `lp_off`, 8048, is `pd_upper`.
-
 Tuples are added from the end of the page, and [each one is given a multiple of 8 bytes](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/backend/storage/page/bufpage.c#L326-L328), so that it starts at an aligned position.
-The first tuple is 46 bytes long, which is rounded up to 48: it starts at 8192 − 48 = 8144.
-The next two start at 8144 − 48 = 8096 and 8096 − 48 = 8048.
-The zero bytes that follow each tuple in the hexdump are this rounding, and `lp_len` does not count them.
+The first tuple is 52 bytes long, which is rounded up to 56: it starts at 8192 − 56 = 8136.
+The second one gets 48 bytes for its 45, and starts at 8136 − 48 = 8088.
+The third one needs no rounding, and its 240 bytes start at 8088 − 240 = 7848.
+The zero bytes that follow the first two tuples in the hexdump are this rounding, and `lp_len` does not count them.
 
-We can now explain why a page fills from both ends.
-Line pointers all have the same size and are found by their position, so they form an array that grows forward.
-Tuples have varying sizes, so they are stacked from the other end.
-The free space stays in one piece between the two, whatever the number and the sizes of the tuples.
-
-Finally, 15 bits can address any byte of a page of up to 32 KB, and this is why `BLCKSZ` cannot be larger.
+A page fills from both ends allowing both the array of pointers and the tuple registry to grow as tuples are inserted.
 
 ## TIDs
 
-Every table has a hidden column named `ctid`, one of its [system columns](https://www.postgresql.org/docs/current/ddl-system-columns.html), which a query only gets when it asks for it by name:
+By selecting the `ctid` column, we can see in which tuple does the version of the row returned by the query live.
 
 ```text
-bonzai=# SELECT ctid, * FROM t;
+bonzai=# SELECT ctid, id, payload FROM t2;
  ctid  | id |    payload
--------+----+----------------
+-------+----+---------------
  (0,1) |  1 | Hello, World!
- (0,2) |  2 | Bonjour Bonsai
- (0,3) |  3 | An other row
+ (0,2) |  2 |
+ (0,3) |  3 | ab
 (3 rows)
 ```
 
 A `ctid` is a TID: the address of a tuple.
 It is made of a block number and a _line pointer number_: the position of a line pointer in the array of that block's page, counting from 1.
-This is the number that `heap_page_items` printed in its `lp` column.
-Postgres does not read the `ctid` column from the file: it [fills it in](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/backend/access/common/heaptuple.c#L632-L674) with the place where it found the tuple.
-With a TID, Postgres does not have to search the table for a tuple:
-
-```text
-bonzai=# SELECT * FROM t WHERE ctid = '(0,2)';
- id |    payload
-----+----------------
-  2 | Bonjour Bonsai
-(1 row)
-```
-
-```text
-TID (0,2)
- ├─ block number 0 ........... the page
- └─ line pointer number 2 .... its second line pointer: lp_off 8096, lp_len 47
-                                └─ bytes 8096..8143 of the page: the tuple
-```
-
-A TID holds no position in bytes: it selects a line pointer, and the line pointer gives the bytes.
-This indirection lets Postgres [move tuples inside a page](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/storage/bufpage.h#L63-L69) without changing their addresses.
-For instance, when Postgres removes old tuples from a page, [`PageRepairFragmentation`](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/backend/storage/page/bufpage.c#L693-L824) packs the remaining ones together at the end of the page: their line pointers get a new `lp_off`, but keep their position in the array.
-
-This matters because TIDs are stored outside of the page they point into.
-Their main holders are indexes: an index entry maps a key to the TID of a tuple, and compacting a page would otherwise mean fixing every index of the table.
-In other words, a TID names a line pointer, and the line pointer says where that name leads today.
-
-{{< callout type="note" icon="🪪" title="Is ctid a row ID?" >}}
-No: a `ctid` identifies a tuple, not a row.
-An `UPDATE` writes a new tuple, so the row gets a new `ctid` (we will see it happen at [the end of this post](#whats-next)), and a `VACUUM FULL` rewrites the whole table.
-{{< /callout >}}
+Notably, a TID holds no position in bytes: it selects a line pointer, and the line pointer gives the bytes.
+This indirection lets Postgres [move tuples inside a page](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/storage/bufpage.h#L63-L69) without changing their addresses. Which in turns allow Postgres to update a row without touching the index entries that point to it, thus avoiding a write in the pages of the index.
 
 ## The four states of a line pointer
 
@@ -192,15 +160,15 @@ An `UPDATE` writes a new tuple, so the row gets a new `ctid` (we will see it hap
 |          3 | `LP_DEAD`     | Nothing: the tuple is gone, but indexes may still hold the TID, so the line pointer cannot be reused yet |
 |          0 | `LP_UNUSED`   | Nothing: nobody holds the TID any more, and the next insert can reuse the line pointer                   |
 
-Only `LP_NORMAL` appears in this post.
-The other three show up once rows have been updated or deleted and Postgres has cleaned the page, which we will study in later posts.
+For now, we only deal with the `LP_NORMAL` variant:
+The other three can only show up after update and deletions.
 
 Note that these states do not say whether a query can see a row: that is decided from the header of the tuple.
 Every tuple that some transaction may still need has a normal line pointer.
 
-## Line pointers in `bonzai`
+## Line pointers in `bonsai`
 
-In `bonzai`, all of this lives in the [`item` module](/bonzai/part-2/doc/bonsai/storage/item/index.html) (most doc comments are omitted in the excerpts of this post).
+In `bonsai`, all of this lives in the [`item` module](/bonzai/part-2/doc/bonsai/storage/item/index.html) (most doc comments are omitted in the excerpts of this post).
 A [`LinePointer`](/bonzai/part-2/doc/bonsai/storage/item/enum.LinePointer.html) has one variant per state, which carries only the fields that mean something in that state, and every 32-bit integer decodes to one of them:
 
 ```rust
@@ -273,13 +241,14 @@ At this level, these bytes are only an [`Item`](/bonzai/part-2/doc/bonsai/storag
 
 ## The header
 
-The first line pointer of `t` says that a tuple occupies 46 bytes from offset 8144 (`0x1fd0`).
-These are the last three lines of the hexdump of the previous post:
+The first line pointer of `t2` says that a tuple occupies 52 bytes from offset 8136 (`0x1fc8`).
+These are the last bytes of the page, from the middle of the line `00001fc0`, whose first half is the end of the second tuple:
 
 ```text
-00001fd0  e4 02 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
-00001fe0  01 00 02 00 02 08 18 00  01 00 00 00 00 00 00 00  |................|
-00001ff0  1d 48 65 6c 6c 6f 2c 20  57 6f 72 6c 64 21 00 00  |.Hello, World!..|
+00001fc0  20 4e 55 4c 4c 00 00 00  e6 02 00 00 00 00 00 00  | NULL...........|
+00001fd0  00 00 00 00 00 00 00 00  01 00 03 00 02 08 18 00  |................|
+00001fe0  01 00 00 00 00 00 00 00  1d 48 65 6c 6c 6f 2c 20  |.........Hello, |
+00001ff0  57 6f 72 6c 64 21 0d 73  68 6f 72 74 00 00 00 00  |World!.short....|
 ```
 
 A heap tuple starts with a header, described in [htup_details.h](https://github.com/postgres/postgres/blob/master/src/include/access/htup_details.h) and in the [Table Row Layout](https://www.postgresql.org/docs/current/storage-page-layout.html#STORAGE-TUPLE-LAYOUT) section of the documentation:
@@ -295,11 +264,11 @@ Here is how the first 24 bytes of our tuple map to its fields (offsets are count
 
 | Offset | Size | Field         | Bytes               | Value     |
 | -----: | ---: | ------------- | ------------------- | --------- |
-|      0 |    4 | `t_xmin`      | `e4 02 00 00`       | 740       |
+|      0 |    4 | `t_xmin`      | `e6 02 00 00`       | 742       |
 |      4 |    4 | `t_xmax`      | `00 00 00 00`       | none      |
 |      8 |    4 | `t_cid`       | `00 00 00 00`       | 0         |
 |     12 |    6 | `t_ctid`      | `00 00 00 00 01 00` | `(0,1)`   |
-|     18 |    2 | `t_infomask2` | `02 00`             | 2 columns |
+|     18 |    2 | `t_infomask2` | `03 00`             | 3 columns |
 |     20 |    2 | `t_infomask`  | `02 08`             | `0x0802`  |
 |     22 |    1 | `t_hoff`      | `18`                | 24        |
 |     23 |    1 | padding       | `00`                |           |
@@ -324,22 +293,37 @@ Let's compare with what `pageinspect` reads (it calls `t_cid` `t_field3`, becaus
 
 ```text
 bonzai=# SELECT lp, t_xmin, t_xmax, t_field3, t_ctid, t_infomask2, t_infomask, t_hoff, t_bits
-bonzai-# FROM heap_page_items(get_raw_page('t', 0));
- lp | t_xmin | t_xmax | t_field3 | t_ctid | t_infomask2 | t_infomask | t_hoff | t_bits
-----+--------+--------+----------+--------+-------------+------------+--------+--------
-  1 |    740 |      0 |        0 | (0,1)  |           2 |       2306 |     24 |
-  2 |    740 |      0 |        0 | (0,2)  |           2 |       2306 |     24 |
-  3 |    740 |      0 |        0 | (0,3)  |           2 |       2306 |     24 |
+bonzai-# FROM heap_page_items(get_raw_page('t2', 0));
+ lp | t_xmin | t_xmax | t_field3 | t_ctid | t_infomask2 | t_infomask | t_hoff |  t_bits
+----+--------+--------+----------+--------+-------------+------------+--------+----------
+  1 |    742 |      0 |        0 | (0,1)  |           3 |       2306 |     24 |
+  2 |    742 |      0 |        0 | (0,2)  |           3 |       2307 |     24 | 10100000
+  3 |    742 |      0 |        0 | (0,3)  |           3 |       2306 |     24 |
 (3 rows)
 ```
 
-Everything matches, except `t_infomask`: the file says `0x0802`, which is 2050, and `pageinspect` says 2306, which is `0x0902`.
+For our first tuple, everything matches except `t_infomask`: the file says `0x0802`, which is 2050, and `pageinspect` says 2306, which is `0x0902`.
 The difference is `HEAP_XMIN_COMMITTED`, and nothing is wrong.
-To answer the `SELECT ctid, * FROM t` of the previous section, Postgres had to find out whether transaction 740 had committed, and it cached the answer in the header of each tuple as a hint bit.
+To answer the `SELECT` of the previous section, Postgres had to find out whether transaction 742 had committed, and it cached the answer in the header of each tuple as a hint bit.
 These are the "reads that write" of the previous post.
 The bit was set in the copy of the page that lives in Postgres's memory, which is the one `get_raw_page` reads, and it will reach the file with the next checkpoint.
 
 Keep these hint bits in mind: our scan will depend on them.
+
+## The null bitmap
+
+The second tuple, `(2, NULL, 'after a NULL')`, stands out in this output: its `t_infomask` has one more bit, and its `t_bits` is not empty.
+It starts at offset 8088 (`0x1f98`), and here is the end of its header, with offsets counted from the start of the tuple:
+
+| Offset | Field        | Bytes   | Value                           |
+| -----: | ------------ | ------- | ------------------------------- |
+|     20 | `t_infomask` | `03 08` | `0x0803`: `HEAP_HASNULL` is set |
+|     22 | `t_hoff`     | `18`    | 24                              |
+|     23 | null bitmap  | `05`    | `0b0000_0101`                   |
+
+- The _null bitmap_ has one bit per column, the first column in the lowest bit, and a bit set to 1 means that the column is **not** NULL. Here, columns 1 and 3 are present, and column 2 is NULL. `pageinspect` prints the lowest bit first, hence `10100000`.
+- The bitmap is only there when the tuple has a NULL. The other two tuples have none, so `HEAP_HASNULL` is not set in their `t_infomask`, and their byte 23 is padding.
+- `t_hoff` is still 24, because a bitmap for up to eight columns fits in byte 23. A ninth column would push `t_hoff` to 32.
 
 ## Parsing the header
 
@@ -387,22 +371,9 @@ This is a rule for the whole series: when `bonzai` meets something that it canno
 
 ## What a tuple does not say
 
-The header told us that our tuple has two columns, that they start at offset 24, and that at least one of them has a variable length.
+The header of a tuple says how many columns it has, where they start, whether one of them has a variable length, and which of them are NULL.
 That is all: nothing in a tuple says what the types of its columns are, or where each of them starts.
 Postgres finds this in its catalog, where the [`pg_attribute`](https://www.postgresql.org/docs/current/catalog-pg-attribute.html) table records the type, the length and the alignment of every column of every table.
-
-We created `t` ourselves as `(id int8, payload text)`, and this is enough to decode the remaining 22 bytes of the tuple:
-
-| Offset | Size | Content                    | Bytes                                    | Value             |
-| -----: | ---: | -------------------------- | ---------------------------------------- | ----------------- |
-|     24 |    8 | `id`                       | `01 00 00 00 00 00 00 00`                | 1                 |
-|     32 |    1 | length header of `payload` | `1d`                                     | 14 bytes in total |
-|     33 |   13 | `payload`                  | `48 65 6c 6c 6f 2c 20 57 6f 72 6c 64 21` | Hello, World!     |
-
-An `int8` is 8 bytes, in the byte order of the machine.
-A `text` has no fixed length, so it starts with a length header.
-Here, this header is the single byte `1d`: its lowest bit is set, which is the mark of a 1-byte header, and its other seven bits hold the length of the value, header included.
-`0x1d >> 1` is 14, which leaves 13 bytes for `Hello, World!`, and brings us to offset 46: the end of the tuple, according to its line pointer.
 
 `bonzai` has no catalog yet, so it knows a single table shape, hard-coded in its [`Row`](/bonzai/part-2/doc/bonsai/heap/tuple/deform/struct.Row.html) type:
 
@@ -414,96 +385,38 @@ pub struct Row {
 }
 ```
 
-This is the shape of `t`, plus a third column: `non_null_payload text NOT NULL`.
-The format has no need for it, but `(int8, text)` alone cannot show a NULL followed by another value, nor a variable-length value that starts wherever the previous one ends.
+This is the shape of `t2`.
 Note that `NOT NULL` is not stored in the tuple either: the constraint lives in the catalog and, in `bonzai`, in the type of the field.
 
 ## NULLs, short values and long values
 
-Let's create a table that has this shape, with three rows chosen to show these cases:
+Knowing this shape is enough to decode the 28 bytes that follow the header of our first tuple, `(1, 'Hello, World!', 'short')`.
+In the tables of this section, offsets are counted from the start of the columns, `t_hoff` bytes into the tuple:
 
-```sql
-CREATE TABLE t2 (
-    id int8 GENERATED ALWAYS AS IDENTITY,
-    payload text,
-    non_null_payload text NOT NULL
-);
-INSERT INTO t2 (payload, non_null_payload) VALUES
-    ('Hello, World!', 'short'),
-    (NULL, 'after a NULL'),
-    ('ab', repeat('x', 200));
-CHECKPOINT;
-```
+| Data offset | Bytes                                    | Meaning                                        |
+| ----------: | ---------------------------------------- | ---------------------------------------------- |
+|           0 | `01 00 00 00 00 00 00 00`                | `id` = 1                                       |
+|           8 | `1d`                                     | 1-byte header: `0x1d >> 1` = 14 bytes in total |
+|           9 | `48 65 6c 6c 6f 2c 20 57 6f 72 6c 64 21` | Hello, World!                                  |
+|          22 | `0d`                                     | 1-byte header: `0x0d >> 1` = 6 bytes in total  |
+|          23 | `73 68 6f 72 74`                         | short                                          |
 
-Please resist the temptation to `SELECT` from `t2` for now: the reason is at [the end of this post](#putting-it-all-together).
-`pageinspect` is safe, since it reads the raw page:
+An `int8` is 8 bytes, in the byte order of the machine.
+A `text` has no fixed length, so it starts with a length header.
+Here, this header is the single byte `1d`: its lowest bit is set, which is the mark of a 1-byte header, and its other seven bits hold the length of the value, header included.
+`0x1d >> 1` is 14, which leaves 13 bytes for `Hello, World!`.
+The next value starts right after, at offset 22, which is not a multiple of 4: a 1-byte header is not aligned.
+Its 6 bytes bring us to offset 28, which is byte 52 of the tuple: its end, according to its line pointer.
 
-```text
-bonzai=# SELECT pg_relation_filepath('t2');
- pg_relation_filepath
-----------------------
- base/16384/16437
-(1 row)
+The second tuple, `(2, NULL, 'after a NULL')`, is the one that has a null bitmap:
 
-bonzai=# SELECT lp, lp_off, lp_flags, lp_len, t_ctid, t_infomask2, t_infomask, t_hoff, t_bits
-bonzai-# FROM heap_page_items(get_raw_page('t2', 0));
- lp | lp_off | lp_flags | lp_len | t_ctid | t_infomask2 | t_infomask | t_hoff |  t_bits
-----+--------+----------+--------+--------+-------------+------------+--------+----------
-  1 |   8136 |        1 |     52 | (0,1)  |           3 |       2050 |     24 |
-  2 |   8088 |        1 |     45 | (0,2)  |           3 |       2051 |     24 | 10100000
-  3 |   7848 |        1 |    240 | (0,3)  |           3 |       2050 |     24 |
-(3 rows)
-```
+| Data offset | Bytes                                 | Meaning                                        |
+| ----------: | ------------------------------------- | ---------------------------------------------- |
+|           0 | `02 00 00 00 00 00 00 00`             | `id` = 2                                       |
+|           8 | `1b`                                  | 1-byte header: `0x1b >> 1` = 13 bytes in total |
+|           9 | `61 66 74 65 72 20 61 20 4e 55 4c 4c` | after a NULL                                   |
 
-```text
-$ hexdump -C data/base/16384/16437
-00000000  00 00 00 00 30 a0 be 01  e5 50 00 00 24 00 a8 1e  |....0....P..$...|
-00000010  00 20 04 20 00 00 00 00  c8 9f 68 00 98 9f 5a 00  |. . ......h...Z.|
-00000020  a8 9e e0 01 00 00 00 00  00 00 00 00 00 00 00 00  |................|
-00000030  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
-*
-00001ea0  00 00 00 00 00 00 00 00  e7 02 00 00 00 00 00 00  |................|
-00001eb0  00 00 00 00 00 00 00 00  03 00 03 00 02 08 18 00  |................|
-00001ec0  03 00 00 00 00 00 00 00  07 61 62 00 30 03 00 00  |.........ab.0...|
-00001ed0  78 78 78 78 78 78 78 78  78 78 78 78 78 78 78 78  |xxxxxxxxxxxxxxxx|
-*
-00001f90  78 78 78 78 78 78 78 78  e7 02 00 00 00 00 00 00  |xxxxxxxx........|
-00001fa0  00 00 00 00 00 00 00 00  02 00 03 00 03 08 18 05  |................|
-00001fb0  02 00 00 00 00 00 00 00  1b 61 66 74 65 72 20 61  |.........after a|
-00001fc0  20 4e 55 4c 4c 00 00 00  e7 02 00 00 00 00 00 00  | NULL...........|
-00001fd0  00 00 00 00 00 00 00 00  01 00 03 00 02 08 18 00  |................|
-00001fe0  01 00 00 00 00 00 00 00  1d 48 65 6c 6c 6f 2c 20  |.........Hello, |
-00001ff0  57 6f 72 6c 64 21 0d 73  68 6f 72 74 00 00 00 00  |World!.short....|
-00002000
-```
-
-Let's start with the second tuple, `(2, NULL, 'after a NULL')`, which starts at offset 8088 (`0x1f98`).
-In the table below, "header" offsets are counted from the start of the tuple, and "data" offsets from the start of its columns, `t_hoff` bytes later:
-
-| Where             | Bytes                                 | Meaning                                         |
-| ----------------- | ------------------------------------- | ----------------------------------------------- |
-| Header, offset 20 | `03 08`                               | `t_infomask` is `0x0803`: `HEAP_HASNULL` is set |
-| Header, offset 22 | `18`                                  | `t_hoff` is still 24                            |
-| Header, offset 23 | `05`                                  | The null bitmap: `0b0000_0101`                  |
-| Data, offset 0    | `02 00 00 00 00 00 00 00`             | `id` = 2                                        |
-| Data, offset 8    | `1b`                                  | 1-byte header: `0x1b >> 1` = 13 bytes in total  |
-| Data, offset 9    | `61 66 74 65 72 20 61 20 4e 55 4c 4c` | after a NULL                                    |
-
-- The _null bitmap_ has one bit per column, the first column in the lowest bit, and a bit set to 1 means that the column is **not** NULL. Here, columns 1 and 3 are present, and column 2 is NULL. `pageinspect` prints the lowest bit first, hence `10100000`.
-- A NULL takes no bytes at all among the columns: the length header of `non_null_payload` directly follows `id`.
-- `t_hoff` is still 24, because a bitmap for up to eight columns fits in byte 23, which was padding in the other tuples. A ninth column would push `t_hoff` to 32.
-
-The first tuple, `(1, 'Hello, World!', 'short')`, has two short values side by side:
-
-| Data offset | Bytes                     | Meaning                          |
-| ----------: | ------------------------- | -------------------------------- |
-|           0 | `01 00 00 00 00 00 00 00` | `id` = 1                         |
-|           8 | `1d`                      | 1-byte header: 14 bytes in total |
-|           9 | 13 bytes                  | Hello, World!                    |
-|          22 | `0d`                      | 1-byte header: 6 bytes in total  |
-|          23 | `73 68 6f 72 74`          | short                            |
-
-The second length header is at offset 22, which is not a multiple of 4: a 1-byte header is not aligned.
+A NULL takes no bytes at all among the columns: the length header of `non_null_payload` directly follows `id`, and only the bitmap says that a column was skipped.
 
 The third tuple, `(3, 'ab', 'xxx…')`, has a value of 200 bytes, which is too long for a 1-byte header:
 
@@ -823,12 +736,12 @@ Cases that such a table cannot contain are covered by [unit tests](https://githu
 
 # Putting it all together
 
-We can now scan `t2`, the table of our walkthrough that has the shape of a `Row`:
+We can now scan `t2`:
 
 ```rust
 let smgr = StorageManager::open("data/base/16384").unwrap();
 let buffers = BufferManager::new(smgr);
-for result in SeqScan::new(&buffers, RelFileNumber(16437)).unwrap() {
+for result in SeqScan::new(&buffers, RelFileNumber(16392)).unwrap() {
     match result {
         Ok((tid, row)) => println!("{tid} {row:?}"),
         Err(error) => println!("error: {error:?}"),
@@ -843,20 +756,9 @@ error: Tuple { tid: Tid { block_number: BlockNumber(0), line_pointer_number: Lin
 ```
 
 2050 is `0x0802`, the `t_infomask` we saw in the hexdump: `HEAP_XMIN_COMMITTED` is missing.
-No query has read these rows since their insertion, so nobody has asked the commit log whether their transaction committed, and the answer is not in the page.
-This is why we had to stay away from `SELECT`.
-We can now give in, and send the page to disk with a `CHECKPOINT`:
-
-```text
-bonzai=# SELECT ctid, id, payload, left(non_null_payload, 12) AS starts_with, length(non_null_payload)
-bonzai-# FROM t2;
- ctid  | id |    payload    | starts_with  | length
--------+----+---------------+--------------+--------
- (0,1) |  1 | Hello, World! | short        |      5
- (0,2) |  2 |               | after a NULL |     12
- (0,3) |  3 | ab            | xxxxxxxxxxxx |    200
-(3 rows)
-```
+Our `SELECT` did set this hint bit, but in Postgres's memory: `pageinspect` showed it there, and the file is still what it was after the insert.
+(If your first run already returns the rows, Postgres has written the page on its own in the meantime: it runs a checkpoint every five minutes by default.)
+A `CHECKPOINT` sends the page to disk:
 
 ```sql
 CHECKPOINT;
@@ -865,7 +767,7 @@ CHECKPOINT;
 Four lines of the file's hexdump have changed:
 
 ```text
-00000000  00 00 00 00 50 26 bf 01  3d 6a 00 00 24 00 a8 1e  |....P&..=j..$...|
+00000000  00 00 00 00 e8 e9 be 01  3a eb 00 00 24 00 a8 1e  |........:...$...|
 00001eb0  00 00 00 00 00 00 00 00  03 00 03 00 02 09 18 00  |................|
 00001fa0  00 00 00 00 00 00 00 00  02 00 03 00 03 09 18 05  |................|
 00001fd0  00 00 00 00 00 00 00 00  01 00 03 00 02 09 18 00  |................|
@@ -882,8 +784,6 @@ Our scan now returns the three rows, each with its TID (the 200 `x` of the last 
 (0,3) Row { id: 3, payload: Some("ab"), non_null_payload: "xxxxxxxxxxxxxxxxxxxxxxxx[...]" }
 ```
 
-The same scan fails on `t`, with a `Truncated` error on its first tuple: `t` has two columns where `Row` expects three, and a tuple does not describe itself.
-
 # What's next
 
 Our scan returns the rows of a table, but only because nothing ever updated or deleted them.
@@ -894,12 +794,12 @@ UPDATE t2 SET payload = 'Bye' WHERE id = 1;
 ```
 
 ```text
-bonzai=# SELECT ctid, id, payload, left(non_null_payload, 12) AS starts_with FROM t2;
- ctid  | id | payload | starts_with
--------+----+---------+--------------
- (0,2) |  2 |         | after a NULL
- (0,3) |  3 | ab      | xxxxxxxxxxxx
- (0,4) |  1 | Bye     | short
+bonzai=# SELECT ctid, id, payload FROM t2;
+ ctid  | id | payload
+-------+----+---------
+ (0,2) |  2 |
+ (0,3) |  3 | ab
+ (0,4) |  1 | Bye
 (3 rows)
 ```
 
@@ -911,9 +811,9 @@ bonzai=# SELECT lp, lp_off, lp_flags, lp_len, t_xmin, t_xmax, t_ctid, t_infomask
 bonzai-# FROM heap_page_items(get_raw_page('t2', 0));
  lp | lp_off | lp_flags | lp_len | t_xmin | t_xmax | t_ctid | t_infomask2 | t_infomask
 ----+--------+----------+--------+--------+--------+--------+-------------+------------
-  1 |   8136 |        1 |     52 |    743 |    744 | (0,4)  |       16387 |       1282
-  2 |   8088 |        1 |     45 |    743 |      0 | (0,2)  |           3 |       2307
-  3 |   7848 |        1 |    240 |    743 |      0 | (0,3)  |           3 |       2306
+  1 |   8136 |        1 |     52 |    742 |    744 | (0,4)  |       16387 |       1282
+  2 |   8088 |        1 |     45 |    742 |      0 | (0,2)  |           3 |       2307
+  3 |   7848 |        1 |    240 |    742 |      0 | (0,3)  |           3 |       2306
   4 |   7800 |        1 |     42 |    744 |      0 | (0,4)  |       32771 |      10498
 (4 rows)
 ```
