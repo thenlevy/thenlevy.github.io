@@ -1,11 +1,11 @@
 ---
 date: "2026-11-22T11:50:00+01:00"
 draft: true
-title: "`bonzai` Part II: How Postgres stores rows in a page"
+title: "`bonsai` Part II: How Postgres stores rows in a page"
 description: "Decoding line pointers, tuple headers and column values byte by byte, then scanning a Postgres table from its files in Rust."
 ---
 
-In [the previous post]({{< relref "/posts/bonzai_1" >}}), we looked at how Postgres divides a table's data into pages, and where to fetch a page from the disk. We also looked at a page's structure and implemented a parser for a page's header.
+In [the previous post]({{< relref "/posts/bonsai_1" >}}), we looked at how Postgres divides a table's data into pages, and where to fetch a page from the disk. We also looked at a page's structure and implemented a parser for a page's header.
 
 In this post, we look at the rest of the page to understand the details of how rows are stored.
 
@@ -19,7 +19,7 @@ In this post we write a version of bonsai that can only handle scenario where on
 
 # A page at a glance
 
-The previous post gave [the layout of a page]({{< relref "/posts/bonzai_1#anatomy-of-a-page-pr-1" >}}): a header, an array of line pointers that grows forward, and tuples that are added from the end of the page.
+The previous post gave [the layout of a page]({{< relref "/posts/bonsai_1#anatomy-of-a-page-pr-1" >}}): a header, an array of line pointers that grows forward, and tuples that are added from the end of the page.
 Postgres designates a tuple by its _TID_ (tuple identifier), a pair of numbers such as `(0,2)`: a block number, then the number of a line pointer in the page of that block, counting from 1.
 Here is where the TID `(0,2)` leads in the only page of `t2`, which has three line pointers (`lp`) and three tuples:
 
@@ -40,7 +40,7 @@ Here is where the TID `(0,2)` leads in the only page of `t2`, which has three li
 
 A page is read in three steps, which are the next three sections of this post:
 
-1. [**Line pointers**](#line-pointers-and-tids-pr-3) say where the tuples are: each one gives the position and the length of one tuple. A TID leads to a line pointer, and never directly to the bytes of the tuple.
+1. [**Line pointers**](#line-pointers-and-tids) say where the tuples are: each one gives the position and the length of one tuple. A TID leads to a line pointer, and never directly to the bytes of the tuple.
 2. [**A tuple**](#anatomy-of-a-tuple-pr-3) starts with a header, which records the transaction that inserted the tuple, the one that deleted it if there is one, and the number of columns. A bitmap that says which columns are NULL follows when it is needed.
 3. [**The columns**](#from-a-tuple-to-a-row-pr-3) come last: their values are stored one after the other, and nothing in the tuple gives their names or their types.
 
@@ -79,7 +79,7 @@ The bytes that follow, up to `pd_lower`, are the line pointer array: There are t
 Postgres can decode them for us, with the `heap_page_items` function of the [`pageinspect`](https://www.postgresql.org/docs/current/pageinspect.html) extension (installed with `CREATE EXTENSION pageinspect;`):
 
 ```text
-bonzai=# SELECT lp, lp_off, lp_flags, lp_len FROM heap_page_items(get_raw_page('t2', 0));
+bonsai=# SELECT lp, lp_off, lp_flags, lp_len FROM heap_page_items(get_raw_page('t2', 0));
  lp | lp_off | lp_flags | lp_len
 ----+--------+----------+--------
   1 |   8136 |        1 |     52
@@ -135,7 +135,7 @@ A page fills from both ends allowing both the array of pointers and the tuple re
 By selecting the `ctid` column, we can see in which tuple does the version of the row returned by the query live.
 
 ```text
-bonzai=# SELECT ctid, id, payload FROM t2;
+bonsai=# SELECT ctid, id, payload FROM t2;
  ctid  | id |    payload
 -------+----+---------------
  (0,1) |  1 | Hello, World!
@@ -168,8 +168,8 @@ Every tuple that some transaction may still need has a normal line pointer.
 
 ## Line pointers in `bonsai`
 
-In `bonsai`, all of this lives in the [`item` module](/bonzai/part-2/doc/bonsai/storage/item/index.html) (most doc comments are omitted in the excerpts of this post).
-A [`LinePointer`](/bonzai/part-2/doc/bonsai/storage/item/enum.LinePointer.html) has one variant per state, which carries only the fields that mean something in that state, and every 32-bit integer decodes to one of them:
+In `bonsai`, all of this lives in the [`item` module](/bonsai/part-2/doc/bonsai/storage/item/index.html) (most doc comments are omitted in the excerpts of this post).
+A [`LinePointer`](/bonsai/part-2/doc/bonsai/storage/item/enum.LinePointer.html) has one variant per state, which carries only the fields that mean something in that state, and every 32-bit integer decodes to one of them:
 
 ```rust
 /// Position of a line pointer in a page's array, counting from 1.
@@ -208,9 +208,6 @@ impl From<u32> for LinePointer {
 }
 ```
 
-Postgres's source calls a line pointer number an `OffsetNumber`, and reserves 0 as invalid (`InvalidOffsetNumber`), so a `LinePointerNumber` wraps a non-zero integer, like the LSNs and the transaction IDs of the previous post.
-`PageOffset` is the new name of the previous post's `LocationIndex`: a number of bytes from the start of the page.
-
 When a TID is stored on disk (in an index entry or, as we will see below, in the header of a tuple), it takes 6 bytes: the block number, as two 16-bit halves with the high half first, then the line pointer number.
 Postgres [declares `ItemPointerData` this way](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/storage/itemptr.h#L20-L47) so that it needs only 2-byte alignment, and no padding:
 
@@ -233,11 +230,11 @@ impl Tid {
 }
 ```
 
-Finally, a page gives access to its line pointers with [`max_line_pointer_number`](/bonzai/part-2/doc/bonsai/storage/page/struct.Page.html#method.max_line_pointer_number) and [`line_pointer`](/bonzai/part-2/doc/bonsai/storage/page/struct.Page.html#method.line_pointer), the counterparts of Postgres's [`PageGetMaxOffsetNumber`](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/storage/bufpage.h#L387-L405) and [`PageGetItemId`](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/storage/bufpage.h#L264-L272): the array is made of the bytes between the header and `pd_lower`, and a page that was never initialized, which is all zeros, has none.
-The counterpart of [`PageGetItem`](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/storage/bufpage.h#L370-L385) is [`item`](/bonzai/part-2/doc/bonsai/storage/page/struct.PageWithValidatedHeader.html#method.item), which returns the bytes that a normal line pointer designates, after checking that they lie between `pd_upper` and `pd_special`, where tuples live.
-At this level, these bytes are only an [`Item`](/bonzai/part-2/doc/bonsai/storage/item/struct.Item.html): nothing here knows what a tuple is, and B-tree pages will store their index entries behind the same line pointers.
+Finally, a page gives access to its line pointers with [`max_line_pointer_number`](/bonsai/part-2/doc/bonsai/storage/page/struct.Page.html#method.max_line_pointer_number) and [`line_pointer`](/bonsai/part-2/doc/bonsai/storage/page/struct.Page.html#method.line_pointer), the counterparts of Postgres's [`PageGetMaxOffsetNumber`](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/storage/bufpage.h#L387-L405) and [`PageGetItemId`](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/storage/bufpage.h#L264-L272): the array is made of the bytes between the header and `pd_lower`, and a page that was never initialized, which is all zeros, has none.
+The counterpart of [`PageGetItem`](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/storage/bufpage.h#L370-L385) is [`item`](/bonsai/part-2/doc/bonsai/storage/page/struct.PageWithValidatedHeader.html#method.item), which returns the bytes that a normal line pointer designates, after checking that they lie between `pd_upper` and `pd_special`, where tuples live.
+At this level, these bytes are only an [`Item`](/bonsai/part-2/doc/bonsai/storage/item/struct.Item.html): nothing here knows what a tuple is, and B-tree pages will store their index entries behind the same line pointers.
 
-# Anatomy of a tuple ([PR #3](https://github.com/thenlevy/bonzai/pull/3))
+# Anatomy of a tuple ([PR #3](https://github.com/thenlevy/bonsai/pull/3))
 
 ## The header
 
@@ -292,8 +289,8 @@ In a few words:
 Let's compare with what `pageinspect` reads (it calls `t_cid` `t_field3`, because these 4 bytes had another use for the `VACUUM FULL` of Postgres 8.4 and earlier):
 
 ```text
-bonzai=# SELECT lp, t_xmin, t_xmax, t_field3, t_ctid, t_infomask2, t_infomask, t_hoff, t_bits
-bonzai-# FROM heap_page_items(get_raw_page('t2', 0));
+bonsai=# SELECT lp, t_xmin, t_xmax, t_field3, t_ctid, t_infomask2, t_infomask, t_hoff, t_bits
+bonsai-# FROM heap_page_items(get_raw_page('t2', 0));
  lp | t_xmin | t_xmax | t_field3 | t_ctid | t_infomask2 | t_infomask | t_hoff |  t_bits
 ----+--------+--------+----------+--------+-------------+------------+--------+----------
   1 |    742 |      0 |        0 | (0,1)  |           3 |       2306 |     24 |
@@ -327,9 +324,9 @@ It starts at offset 8088 (`0x1f98`), and here is the end of its header, with off
 
 ## Parsing the header
 
-In `bonzai`, a [`Tuple`](/bonzai/part-2/doc/bonsai/heap/tuple/struct.Tuple.html) is made of a parsed [`TupleHeader`](/bonzai/part-2/doc/bonsai/heap/tuple/struct.TupleHeader.html) and of two slices of the page: the null bitmap, and the bytes of the columns.
+In `bonsai`, a [`Tuple`](/bonsai/part-2/doc/bonsai/heap/tuple/struct.Tuple.html) is made of a parsed [`TupleHeader`](/bonsai/part-2/doc/bonsai/heap/tuple/struct.TupleHeader.html) and of two slices of the page: the null bitmap, and the bytes of the columns.
 The header keeps `t_infomask2` and `t_infomask` as stored, with one accessor per flag and one for the number of columns.
-Their [documentation](/bonzai/part-2/doc/bonsai/heap/tuple/struct.TupleHeader.html#structfield.infomask2) shows where each of these twenty pieces sits and what it means, although most of them only matter in later posts.
+Their [documentation](/bonsai/part-2/doc/bonsai/heap/tuple/struct.TupleHeader.html#structfield.infomask2) shows where each of these twenty pieces sits and what it means, although most of them only matter in later posts.
 
 A tuple is parsed from the item that its line pointer designates.
 Once the fields of the fixed header are read, at the offsets of the table above, what remains is to find where the null bitmap ends and where the columns start:
@@ -364,10 +361,10 @@ impl<'a> Item<'a> {
 
 The null bitmap is only there when `HEAP_HASNULL` is set, with one bit per column, rounded up to whole bytes, and `t_hoff` (the `header_size` field) must leave room for it and be a multiple of 8.
 
-A [`TupleError`](/bonzai/part-2/doc/bonsai/heap/tuple/enum.TupleError.html) describes a tuple that is invalid, with one exception: its variant `Unimplemented` is for tuples that Postgres reads without trouble, and that `bonzai` cannot read yet.
-This is a rule for the whole series: when `bonzai` meets something that it cannot interpret yet, it fails instead of guessing.
+A [`TupleError`](/bonsai/part-2/doc/bonsai/heap/tuple/enum.TupleError.html) describes a tuple that is invalid, with one exception: its variant `Unimplemented` is for tuples that Postgres reads without trouble, and that `bonsai` cannot read yet.
+This is a rule for the whole series: when `bonsai` meets something that it cannot interpret yet, it fails instead of guessing.
 
-# From a tuple to a row ([PR #3](https://github.com/thenlevy/bonzai/pull/3))
+# From a tuple to a row ([PR #3](https://github.com/thenlevy/bonsai/pull/3))
 
 ## What a tuple does not say
 
@@ -375,7 +372,7 @@ The header of a tuple says how many columns it has, where they start, whether on
 That is all: nothing in a tuple says what the types of its columns are, or where each of them starts.
 Postgres finds this in its catalog, where the [`pg_attribute`](https://www.postgresql.org/docs/current/catalog-pg-attribute.html) table records the type, the length and the alignment of every column of every table.
 
-`bonzai` has no catalog yet, so it knows a single table shape, hard-coded in its [`Row`](/bonzai/part-2/doc/bonsai/heap/tuple/deform/struct.Row.html) type:
+`bonsai` has no catalog yet, so it knows a single table shape, hard-coded in its [`Row`](/bonsai/part-2/doc/bonsai/heap/tuple/deform/struct.Row.html) type:
 
 ```rust
 pub struct Row {
@@ -386,7 +383,7 @@ pub struct Row {
 ```
 
 This is the shape of `t2`.
-Note that `NOT NULL` is not stored in the tuple either: the constraint lives in the catalog and, in `bonzai`, in the type of the field.
+Note that `NOT NULL` is not stored in the tuple either: the constraint lives in the catalog and, in `bonsai`, in the type of the field.
 
 ## NULLs, short values and long values
 
@@ -442,7 +439,7 @@ On a little-endian machine (the [comment in varatt.h](https://github.com/postgre
 | `xxxxxx10`               | 4-byte header, followed by a compressed value  | The 32-bit integer, shifted right by 2 |
 
 Postgres only compresses a value or moves it out of the row (this is [TOAST](https://www.postgresql.org/docs/current/storage-toast.html)) when the row exceeds about 2 KB.
-Our rows stay far below, and `bonzai` refuses these two forms for now.
+Our rows stay far below, and `bonsai` refuses these two forms for now.
 
 As for alignment: an `int8` starts at a multiple of 8, a 4-byte header starts at a multiple of 4, after zero bytes of padding, and a 1-byte header starts anywhere.
 These offsets are counted from the start of the columns, but values end up aligned in the page as well, since `t_hoff` and the position of the tuple in the page are both multiples of 8.
@@ -464,7 +461,7 @@ Both are stored in exactly the same way.
 ## Deforming a tuple
 
 In Postgres, splitting a tuple into the values of its columns is called _deforming_ it: [`heap_deform_tuple`](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/backend/access/common/heaptuple.c#L1236-L1366) does it, and `heap_form_tuple` does the opposite.
-`bonzai`'s [`deform`](/bonzai/part-2/doc/bonsai/heap/tuple/deform/fn.deform.html) reads the three columns of a `Row` one after the other, with a cursor that holds the index of the next column and the current offset in the bytes of the columns: [`Columns`](https://github.com/thenlevy/bonzai/blob/118d3014d07adb383bcdeaf745551ba642e58718/src/heap/tuple/deform.rs#L30-L164).
+`bonsai`'s [`deform`](/bonsai/part-2/doc/bonsai/heap/tuple/deform/fn.deform.html) reads the three columns of a `Row` one after the other, with a cursor that holds the index of the next column and the current offset in the bytes of the columns: [`Columns`](https://github.com/thenlevy/bonsai/blob/118d3014d07adb383bcdeaf745551ba642e58718/src/heap/tuple/deform.rs#L30-L164).
 Its method `next_is_null` reads the null bitmap, and `next_varlena` applies the rules we have just seen:
 
 ```rust
@@ -561,13 +558,13 @@ On the wire, each value is preceded by a plain 32-bit length (-1 for a NULL), bi
 The files hold the format that the server itself works on.
 {{< /callout >}}
 
-# Scanning a table ([PR #3](https://github.com/thenlevy/bonzai/pull/3))
+# Scanning a table ([PR #3](https://github.com/thenlevy/bonsai/pull/3))
 
 ## Getting pages through a buffer manager
 
 At the end of the previous post, we asked the storage manager for a page, and validated it ourselves.
 In Postgres, the code that reads tables never talks to the storage manager: it gets its pages from the _buffer manager_ ([`bufmgr.c`](https://github.com/postgres/postgres/blob/master/src/backend/storage/buffer/bufmgr.c)), which keeps recently used pages in memory, in the _buffer pool_.
-`bonzai` now has the same layers:
+`bonsai` now has the same layers:
 
 ```text
 SeqScan ............... the heap access method   (heapam.c)
@@ -579,7 +576,7 @@ StorageManager ........ the storage manager      (smgr.c, md.c)
 files ................. base/<database>/<relfilenode>
 ```
 
-For now, our [`BufferManager`](/bonzai/part-2/doc/bonsai/storage/buffer/struct.BufferManager.html) has no pool: every call to [`validated_read`](/bonzai/part-2/doc/bonsai/storage/buffer/struct.BufferManager.html#method.validated_read) reads the block from disk into a fresh copy, validates it as in the previous post, and returns it inside a [`PageGuard`](/bonzai/part-2/doc/bonsai/storage/buffer/struct.PageGuard.html).
+For now, our [`BufferManager`](/bonsai/part-2/doc/bonsai/storage/buffer/struct.BufferManager.html) has no pool: every call to [`validated_read`](/bonsai/part-2/doc/bonsai/storage/buffer/struct.BufferManager.html#method.validated_read) reads the block from disk into a fresh copy, validates it as in the previous post, and returns it inside a [`PageGuard`](/bonsai/part-2/doc/bonsai/storage/buffer/struct.PageGuard.html).
 It already follows Postgres on two points:
 
 - **Pages are validated here**, and not in the storage manager. In Postgres too, `md.c` returns the bytes as they are, and it is the buffer manager that runs [`PageIsVerified`](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/backend/storage/page/bufpage.c#L63-L174) on what it has read, because what to do with a bad page depends on who asked for it: one of its [reading modes](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/backend/storage/buffer/bufmgr.c#L886-L912) replaces a damaged page with an empty one.
@@ -590,7 +587,7 @@ The pool itself will get a post of its own.
 ## The sequential scan
 
 A sequential scan reads the pages of a heap one after the other, and follows every line pointer of every page.
-Our [`SeqScan`](/bonzai/part-2/doc/bonsai/heap/scan/struct.SeqScan.html) is an iterator that yields each row with its TID.
+Our [`SeqScan`](/bonsai/part-2/doc/bonsai/heap/scan/struct.SeqScan.html) is an iterator that yields each row with its TID.
 A table is designated by its `relfilenode`, as in the previous post, since names will only come with the catalog.
 
 ```rust
@@ -686,15 +683,15 @@ Here is how this compares with a sequential scan in Postgres:
 - **The scan holds a page and a line pointer number**, not a TID: it keeps its page pinned while it walks the line pointers, instead of fetching it again for each tuple. Postgres's scan state has [the same fields](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/access/heapam.h#L68-L73): `rs_cbuf` and `rs_cblock` for the page, `rs_coffset` for the line pointer number.
 - **Pages of zeros are skipped.** Extending a table can leave such pages behind, as we saw in the previous post, and they have no line pointers.
 - **Line pointers that are not normal are skipped**, as [in Postgres](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/backend/access/heap/heapam.c#L1009-L1015): they hold no tuple.
-- **Tuples that are not marked as live rows are refused.** This is where we part from Postgres, which decides whether a tuple is a row for the running query by looking at the transactions in `t_xmin` and `t_xmax`, and by asking its commit log whether they committed. `bonzai` does not read the commit log yet, but the hint bits cache its answers in the tuple. With both `HEAP_XMIN_COMMITTED` and `HEAP_XMAX_INVALID`, the tuple was inserted by a transaction that committed, and nothing deleted it: once no transaction is running, it is a row for everybody. Anything else makes the scan fail with `UnsupportedVisibility`.
+- **Tuples that are not marked as live rows are refused.** This is where we part from Postgres, which decides whether a tuple is a row for the running query by looking at the transactions in `t_xmin` and `t_xmax`, and by asking its commit log whether they committed. `bonsai` does not read the commit log yet, but the hint bits cache its answers in the tuple. With both `HEAP_XMIN_COMMITTED` and `HEAP_XMAX_INVALID`, the tuple was inserted by a transaction that committed, and nothing deleted it: once no transaction is running, it is a row for everybody. Anything else makes the scan fail with `UnsupportedVisibility`.
 
-The iterator stops after the first error, and a [`ScanError`](/bonzai/part-2/doc/bonsai/heap/scan/enum.ScanError.html) says where it happened: a block number, or a TID.
+The iterator stops after the first error, and a [`ScanError`](/bonsai/part-2/doc/bonsai/heap/scan/enum.ScanError.html) says where it happened: a block number, or a TID.
 
-# Testing against Postgres ([PR #3](https://github.com/thenlevy/bonzai/pull/3))
+# Testing against Postgres ([PR #3](https://github.com/thenlevy/bonsai/pull/3))
 
-The previous post set up a testing framework: `make-db.sh` builds a cluster and runs SQL fixtures in it, the fixtures record what Postgres says about the state they create, and Rust tests compare it with what `bonzai` reads in the files.
+The previous post set up a testing framework: `make-db.sh` builds a cluster and runs SQL fixtures in it, the fixtures record what Postgres says about the state they create, and Rust tests compare it with what `bonsai` reads in the files.
 
-A new fixture, [`heap-scan.sql`](https://github.com/thenlevy/bonzai/blob/118d3014d07adb383bcdeaf745551ba642e58718/tests/fixtures/heap-scan.sql), creates a table that has the three columns of `Row`, and 1000 rows that fill 43 pages.
+A new fixture, [`heap-scan.sql`](https://github.com/thenlevy/bonsai/blob/118d3014d07adb383bcdeaf745551ba642e58718/tests/fixtures/heap-scan.sql), creates a table that has the three columns of `Row`, and 1000 rows that fill 43 pages.
 Their values make every case of the previous section happen: NULLs, empty strings, non-ASCII text, lengths on both sides of 126 bytes, with and without padding.
 The table's primary key also makes Postgres build a B-tree on `id`, which we will read in a later post.
 The fixture then records what Postgres sees:
@@ -725,14 +722,14 @@ A few things in there deserve an explanation:
 
 - The `SELECT count(*)` sets the hint bits before the pages are written, since our scan requires them.
 - What Postgres sees goes to two files written by `COPY`: the rows with their `ctid`, as `SELECT` returns them, and every line pointer and tuple header, as `heap_page_items` returns them. `COPY` needs absolute paths, which the script builds from the `data_directory` setting and keeps in the `psql` variables `rows_file` and `items_file`.
-- [`make-db.sh`](https://github.com/thenlevy/bonzai/blob/118d3014d07adb383bcdeaf745551ba642e58718/tests/fixtures/make-db.sh) now starts the server with `autovacuum = off`. A `VACUUM` running in the background could modify pages after the script has recorded them (it sets a flag in page headers and can freeze tuples, which changes LSNs and checksums), and the tests would then fail from time to time.
+- [`make-db.sh`](https://github.com/thenlevy/bonsai/blob/118d3014d07adb383bcdeaf745551ba642e58718/tests/fixtures/make-db.sh) now starts the server with `autovacuum = off`. A `VACUUM` running in the background could modify pages after the script has recorded them (it sets a flag in page headers and can freeze tuples, which changes LSNs and checksums), and the tests would then fail from time to time.
 
-On the Rust side, [`tests/heap.rs`](https://github.com/thenlevy/bonzai/blob/118d3014d07adb383bcdeaf745551ba642e58718/tests/heap.rs) has two tests:
+On the Rust side, [`tests/heap.rs`](https://github.com/thenlevy/bonsai/blob/118d3014d07adb383bcdeaf745551ba642e58718/tests/heap.rs) has two tests:
 
 - `a_sequential_scan_returns_what_select_returned` checks that our scan returns exactly the rows that `SELECT` returned, each at the same TID. It first asserts that the fixture does contain each of the cases listed above, so that a later change to the fixture cannot silently remove one.
 - `line_pointers_and_tuple_headers_read_like_pageinspect` compares every line pointer and every field of every tuple header of the 43 pages with what `pageinspect` read.
 
-Cases that such a table cannot contain are covered by [unit tests](https://github.com/thenlevy/bonzai/blob/118d3014d07adb383bcdeaf745551ba642e58718/src/heap/scan.rs#L153-L384) on pages built by hand: line pointers that are unused, dead or redirected, a line pointer that points into the page header, tuples without the right hint bits, and a page stored at the wrong block.
+Cases that such a table cannot contain are covered by [unit tests](https://github.com/thenlevy/bonsai/blob/118d3014d07adb383bcdeaf745551ba642e58718/src/heap/scan.rs#L153-L384) on pages built by hand: line pointers that are unused, dead or redirected, a line pointer that points into the page header, tuples without the right hint bits, and a page stored at the wrong block.
 
 # Putting it all together
 
@@ -794,7 +791,7 @@ UPDATE t2 SET payload = 'Bye' WHERE id = 1;
 ```
 
 ```text
-bonzai=# SELECT ctid, id, payload FROM t2;
+bonsai=# SELECT ctid, id, payload FROM t2;
  ctid  | id | payload
 -------+----+---------
  (0,2) |  2 |
@@ -807,8 +804,8 @@ The table still has three rows, but row 1 has moved to `(0,4)`.
 After a `CHECKPOINT`, the page holds four tuples:
 
 ```text
-bonzai=# SELECT lp, lp_off, lp_flags, lp_len, t_xmin, t_xmax, t_ctid, t_infomask2, t_infomask
-bonzai-# FROM heap_page_items(get_raw_page('t2', 0));
+bonsai=# SELECT lp, lp_off, lp_flags, lp_len, t_xmin, t_xmax, t_ctid, t_infomask2, t_infomask
+bonsai-# FROM heap_page_items(get_raw_page('t2', 0));
  lp | lp_off | lp_flags | lp_len | t_xmin | t_xmax | t_ctid | t_infomask2 | t_infomask
 ----+--------+----------+--------+--------+--------+--------+-------------+------------
   1 |   8136 |        1 |     52 |    742 |    744 | (0,4)  |       16387 |       1282

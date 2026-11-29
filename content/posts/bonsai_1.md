@@ -1,11 +1,13 @@
 ---
 date: "2026-10-31T23:55:00+01:00"
 draft: false
-title: "`bonzai` Part I: How Postgres stores pages on disk"
+aliases:
+  - /posts/bonzai_1/
+title: "`bonsai` Part I: How Postgres stores pages on disk"
 description: "Finding the file behind a Postgres table, reading its first 8 KB page byte by byte, then fetching and parsing pages in Rust."
 ---
 
-I have started [`bonzai`](https://github.com/thenlevy/bonzai): a small B-tree engine that mimics Postgres's on-disk format. My goal with this project is to understand the internals of some of Postgres's features (MVCC, crash recovery, etc.) by implementing them myself.
+I have started [`bonsai`](https://github.com/thenlevy/bonsai): a small B-tree engine that mimics Postgres's on-disk format. My goal with this project is to understand the internals of some of Postgres's features (MVCC, crash recovery, etc.) by implementing them myself.
 As I progress, I want to write posts about the concepts that I will learn along the way, and show how they translate into code.
 
 In this article, we look at where Postgres stores a table on disk and how its pages are laid out, and we implement utilities to read and parse Postgres pages from the file system.
@@ -17,7 +19,7 @@ The rows stored inside these pages will be the subject of a later post.
 
 Before digging into code, let's start by inspecting files actually created by Postgres.
 We start by creating a new _cluster_ (i.e. a collection of databases managed by a Postgres instance), and starting an instance to manage it.
-Then we create the `bonzai` database and connect to it:
+Then we create the `bonsai` database and connect to it:
 
 ```sh
 # Create a new cluster, with a checksum in every page
@@ -26,9 +28,9 @@ initdb -D data --data-checksums -U postgres -A trust
 # Start the postgres instance
 pg_ctl -D data -l log start
 # Create the database
-createdb -U postgres bonzai
+createdb -U postgres bonsai
 # Connect to the database with the psql client
-psql -U postgres -d bonzai
+psql -U postgres -d bonsai
 ```
 
 Using the `psql` client, we create a table with a few rows, and we use the `CHECKPOINT` command to force the changes to be written to disk.
@@ -49,11 +51,11 @@ We will see how when we explore the WAL.
 Everything a cluster stores lives under its `data` directory, and each database gets a subdirectory of `base/` named after the database's OID (Object IDentifier):
 
 ```text
-bonzai=# SELECT oid, datname FROM pg_database;
+bonsai=# SELECT oid, datname FROM pg_database;
   oid  |  datname
 -------+-----------
      5 | postgres
- 16384 | bonzai
+ 16384 | bonsai
      1 | template1
      4 | template0
 (4 rows)
@@ -67,7 +69,7 @@ We'll explore the `fsm` and `vm` forks when we discuss how `VACUUM` works.
 Forks are named after the relation's `relfilenode`, which can be found in the `pg_class` catalog:
 
 ```text
-bonzai=# SELECT oid, relname, relfilenode FROM pg_class WHERE relname = 't';
+bonsai=# SELECT oid, relname, relfilenode FROM pg_class WHERE relname = 't';
   oid  | relname | relfilenode
 -------+---------+-------------
  16386 | t       |       16386
@@ -89,14 +91,14 @@ For now our table is small, so we expect its data to live in `data/base/16384/16
 We could also have reached this conclusion using the `pg_relation_filepath` function, which immediately gives us the result.
 
 ```text
-bonzai=# SELECT pg_relation_filepath('t');
+bonsai=# SELECT pg_relation_filepath('t');
  pg_relation_filepath
 ----------------------
  base/16384/16386
 (1 row)
 ```
 
-Fork segments are sequences of blocks of `BLCKSZ` bytes, where `BLCKSZ` is a constant chosen when Postgres is compiled. In practice `BLCKSZ` is almost always 8192 bytes, and this is the value we'll use in `bonzai`.
+Fork segments are sequences of blocks of `BLCKSZ` bytes, where `BLCKSZ` is a constant chosen when Postgres is compiled. In practice `BLCKSZ` is almost always 8192 bytes, and this is the value we'll use in `bonsai`.
 
 Block `n` of a fork starts at position `n * BLCKSZ` bytes from the start of the fork (counting across its segments).
 
@@ -140,9 +142,9 @@ Before we dive into the details of how to interpret those bytes, we can already 
 - Then a long empty region.
 - Then a non-empty region, which notably contains the three strings that we inserted into the table, in reverse order of insertion.
 
-# Anatomy of a page ([PR #1](https://github.com/thenlevy/bonzai/pull/1))
+# Anatomy of a page ([PR #1](https://github.com/thenlevy/bonsai/pull/1))
 
-All pages share the same layout, described in [bufpage.h](https://github.com/postgres/postgres/blob/master/src/include/storage/bufpage.h) and summarized in the documentation of `bonzai`'s [`page` module](/bonzai/part-1/doc/bonsai/storage/page/index.html):
+All pages share the same layout, described in [bufpage.h](https://github.com/postgres/postgres/blob/master/src/include/storage/bufpage.h) and summarized in the documentation of `bonsai`'s [`page` module](/bonsai/part-1/doc/bonsai/storage/page/index.html):
 
 ```text
 +--------+---------------+----------------+--------------+---------+
@@ -169,7 +171,7 @@ In our hexdump above, the "non-zero region at the beginning" corresponds to the 
 
 ## The header
 
-In `bonzai`, a [`Page`](/bonzai/part-1/doc/bonsai/storage/page/struct.Page.html) is nothing but its bytes, and its header is parsed into a [`Header`](/bonzai/part-1/doc/bonsai/storage/page/struct.Header.html) whose fields mirror Postgres's `PageHeaderData` (most doc comments are omitted in the excerpts of this post):
+In `bonsai`, a [`Page`](/bonsai/part-1/doc/bonsai/storage/page/struct.Page.html) is nothing but its bytes, and its header is parsed into a [`Header`](/bonsai/part-1/doc/bonsai/storage/page/struct.Header.html) whose fields mirror Postgres's `PageHeaderData` (most doc comments are omitted in the excerpts of this post):
 
 ```rust
 /// An 8 KB block, exactly as stored on disk.
@@ -211,11 +213,11 @@ In a few words:
 - `pd_pagesize_version` packs the page size and the version of the layout (4, since Postgres 8.3) into a single 16-bit integer: 8192 \| 4 = 8196.
 - `pd_prune_xid` is the oldest transaction that deleted or updated a row on the page, a hint that pruning the page may free some space. Nothing was deleted yet, so it is zero.
 
-The project's [rustdoc](/bonzai/part-1/doc/bonsai/storage/page/struct.Header.html) goes into more detail.
+The project's [rustdoc](/bonsai/part-1/doc/bonsai/storage/page/struct.Header.html) goes into more detail.
 
 ### Parsing the header
 
-Fields are stored in the machine's byte order, and `bonzai` assumes little-endian (see `read_u16` below).
+Fields are stored in the machine's byte order, and `bonsai` assumes little-endian (see `read_u16` below).
 How the LSN is parsed is a bit convoluted for historical reasons:
 The LSN used to be handled as two 32-bit integers, a "log file" number and an offset within that file, so that the WAL could grow past 4 GB using only 32-bit integers.
 It has been a single 64-bit integer since Postgres 9.3, but pages still store the two halves so that the on-disk format did not change.
@@ -260,7 +262,7 @@ Before letting a page into the buffer pool, [`PageIsVerified`](https://github.co
 `try_from_raw` runs the same checks, the one on flags being done by `PageFlags::try_from`, which refuses bits Postgres doesn't define.
 
 Postgres uses the value 0 to mean "invalid" for both LSNs and transaction IDs.
-In `bonzai`, these types wrap non-zero integers, so the invalid value becomes `None` and the `Option` is free:
+In `bonsai`, these types wrap non-zero integers, so the invalid value becomes `None` and the `Option` is free:
 
 ```rust
 pub struct XLogRecPtr(NonZeroU64);
@@ -280,7 +282,7 @@ const _: () = assert!(size_of::<Option<XLogRecPtr>>() == size_of::<u64>());
 When the option is enabled (which is the case by default since Postgres 18), Postgres stores a 16-bit checksum in every page in order to detect data corruption.
 
 A deep dive into the algorithm that computes the checksum would go beyond the scope of this series.
-What really matters is that `bonzai` computes exactly the same value as Postgres, which the tests below check.
+What really matters is that `bonsai` computes exactly the same value as Postgres, which the tests below check.
 We therefore rely on an AI-generated translation of the C code in [checksum_impl.h](https://github.com/postgres/postgres/blob/master/src/include/storage/checksum_impl.h) to Rust.
 Still, one property is worth pointing out: the checksum takes the block number into account, so a valid page written at the wrong place is caught (our page validates as block 0, but as block 1 the computed checksum would be 13340 instead of 13339).
 
@@ -298,7 +300,7 @@ pub fn checksum_page(page: &Page, block: BlockNumber) -> u16 {
 If you inspect the page with `pageinspect` right after the `CHECKPOINT`, you will find no checksum:
 
 ```text
-bonzai=# SELECT lsn, checksum, lower, upper FROM page_header(get_raw_page('t', 0));
+bonsai=# SELECT lsn, checksum, lower, upper FROM page_header(get_raw_page('t', 0));
     lsn    | checksum | lower | upper
 -----------+----------+-------+-------
  0/1B642A8 |        0 |    36 |  8048
@@ -313,7 +315,7 @@ After restarting the server, the page is read back from disk, and the checksum s
 
 ## Validated pages
 
-The checks described so far are bundled in [`Page::try_validated_for_block`](/bonzai/part-1/doc/bonsai/storage/page/struct.Page.html#method.try_validated_for_block), the counterpart of Postgres's [`PageIsVerified`](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/backend/storage/page/bufpage.c#L63-L174).
+The checks described so far are bundled in [`Page::try_validated_for_block`](/bonsai/part-1/doc/bonsai/storage/page/struct.Page.html#method.try_validated_for_block), the counterpart of Postgres's [`PageIsVerified`](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/backend/storage/page/bufpage.c#L63-L174).
 It returns a `ValidatedPage`, a page whose checksum and header have been checked for a given block.
 When Postgres extends a relation, it first writes pages of zeros to the file and initializes them in memory later, so a crash can leave all-zero pages behind. Such pages are therefore valid, even though they have no checksum.
 A page whose `pd_upper` is 0 has never been initialized, and is accepted only if all its bytes are zero:
@@ -335,9 +337,9 @@ pub fn try_validated_for_block<'a>(
 }
 ```
 
-On the write side, [`Page::try_set_checksum_for_block`](/bonzai/part-1/doc/bonsai/storage/page/struct.Page.html#method.try_set_checksum_for_block) refuses pages with an invalid header, stamps the checksum and returns a `ValidatedPage` too.
+On the write side, [`Page::try_set_checksum_for_block`](/bonsai/part-1/doc/bonsai/storage/page/struct.Page.html#method.try_set_checksum_for_block) refuses pages with an invalid header, stamps the checksum and returns a `ValidatedPage` too.
 
-# Testing framework ([PR #1](https://github.com/thenlevy/bonzai/pull/1))
+# Testing framework ([PR #1](https://github.com/thenlevy/bonsai/pull/1))
 
 Let's test our implementation against Postgres: we should be able to read pages written by Postgres, parse their headers and check that their checksums match.
 
@@ -345,16 +347,16 @@ To that end, we create a small testing framework, made of three pieces:
 
 - **a script**, `make-db.sh`, which builds a fresh cluster and runs the fixtures against it;
 - **fixtures**, SQL scripts that set up some state in the cluster and record what Postgres says about it;
-- **Rust tests**, which load the pages Postgres wrote along with what it said about them, and compare both to what `bonzai` reads.
+- **Rust tests**, which load the pages Postgres wrote along with what it said about them, and compare both to what `bonsai` reads.
 
 ## Building a cluster
 
-The script [`tests/fixtures/make-db.sh`](https://github.com/thenlevy/bonzai/blob/e41e161d3f9617ac9da8c68c2bd6c8b20833edc9/tests/fixtures/make-db.sh) rebuilds a cluster from scratch in the git-ignored `postgres/` directory.
+The script [`tests/fixtures/make-db.sh`](https://github.com/thenlevy/bonsai/blob/e41e161d3f9617ac9da8c68c2bd6c8b20833edc9/tests/fixtures/make-db.sh) rebuilds a cluster from scratch in the git-ignored `postgres/` directory.
 It then runs every `tests/fixtures/*.sql` script, storing Postgres's output in `postgres/<name>.facts`, and stops the server cleanly so that every page is on disk.
 
 ## Recording what Postgres sees
 
-The first fixture, [`postgres-heap-page.sql`](https://github.com/thenlevy/bonzai/blob/e41e161d3f9617ac9da8c68c2bd6c8b20833edc9/tests/fixtures/postgres-heap-page.sql), creates the same table as our walkthrough, and dumps the header of its first page with `pageinspect`:
+The first fixture, [`postgres-heap-page.sql`](https://github.com/thenlevy/bonsai/blob/e41e161d3f9617ac9da8c68c2bd6c8b20833edc9/tests/fixtures/postgres-heap-page.sql), creates the same table as our walkthrough, and dumps the header of its first page with `pageinspect`:
 
 ```sql
 CREATE TABLE t (id int8 GENERATED ALWAYS AS IDENTITY, payload text);
@@ -412,12 +414,12 @@ prune_xid=0
 These values differ from our walkthrough because the fixture runs in another cluster, in its `postgres` database (OID 5).
 Since it creates no database first, the identity sequence takes OID 16384 and the table 16385, and the LSN and the checksum differ too.
 
-## Comparing with `bonzai`
+## Comparing with `bonsai`
 
-On the Rust side, [`tests/postgres.rs`](https://github.com/thenlevy/bonzai/blob/e41e161d3f9617ac9da8c68c2bd6c8b20833edc9/tests/postgres.rs) reads the facts, loads block 0 of the file they point to into `POSTGRES.page`, and builds the header `pageinspect` saw into `POSTGRES.header`.
+On the Rust side, [`tests/postgres.rs`](https://github.com/thenlevy/bonsai/blob/e41e161d3f9617ac9da8c68c2bd6c8b20833edc9/tests/postgres.rs) reads the facts, loads block 0 of the file they point to into `POSTGRES.page`, and builds the header `pageinspect` saw into `POSTGRES.header`.
 
-The tests check that `bonzai` reads the same header as `pageinspect`, that it computes the same checksum as Postgres, and that the page fails validation as block 1.
-The most interesting one clears the checksum, seals the page again, and checks that `bonzai` writes back exactly the bytes Postgres wrote:
+The tests check that `bonsai` reads the same header as `pageinspect`, that it computes the same checksum as Postgres, and that the page fails validation as block 1.
+The most interesting one clears the checksum, seals the page again, and checks that `bonsai` writes back exactly the bytes Postgres wrote:
 
 ```rust
 #[test]
@@ -432,12 +434,12 @@ fn sealing_writes_back_what_postgres_wrote() {
 }
 ```
 
-# Reading blocks from a fork ([PR #2](https://github.com/thenlevy/bonzai/pull/2))
+# Reading blocks from a fork ([PR #2](https://github.com/thenlevy/bonsai/pull/2))
 
 In the tests above, the page is read from the file system directly.
 In Postgres, fetching pages from the file system is the job of the _storage manager_ ([`smgr.c`](https://github.com/postgres/postgres/blob/master/src/backend/storage/smgr/smgr.c) and [`md.c`](https://github.com/postgres/postgres/blob/master/src/backend/storage/smgr/md.c)).
 
-In `bonzai`, this is done by the [`StorageManager`](/bonzai/part-1/doc/bonsai/storage/manager/struct.StorageManager.html).
+In `bonsai`, this is done by the [`StorageManager`](/bonsai/part-1/doc/bonsai/storage/manager/struct.StorageManager.html).
 
 A block is addressed by its relation, its fork and its block number:
 
@@ -464,14 +466,14 @@ pub struct BlockIdentifier {
 
 A `StorageManager` is opened on the directory of a database (`base/<database OID>`), and turns these addresses into a file and an offset, following the naming rules we saw above.
 
-To know how many blocks a fork has, `bonzai` follows the rules of Postgres's [`mdnblocks`](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/backend/storage/smgr/md.c#L1224-L1285):
+To know how many blocks a fork has, `bonsai` follows the rules of Postgres's [`mdnblocks`](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/backend/storage/smgr/md.c#L1224-L1285):
 
 - Segments are opened in order, until one is missing or isn't full: only the last segment of a fork can be partly filled.
 - A partly written block at the end of a segment, left by a crash, doesn't count.
 - A segment holding more than 1 GB of blocks is an error.
 
-See [`load_fork`](https://github.com/thenlevy/bonzai/blob/1c543bb6beeb1c82a296bfe8c3fa7f712f560db1/src/storage/manager.rs#L139-L205) for the implementation.
-The segments of a fork are opened and counted once, then cached, and [`read`](/bonzai/part-1/doc/bonsai/storage/manager/struct.StorageManager.html#method.read) checks that a block exists before reading it at its offset.
+See [`load_fork`](https://github.com/thenlevy/bonsai/blob/1c543bb6beeb1c82a296bfe8c3fa7f712f560db1/src/storage/manager.rs#L139-L205) for the implementation.
+The segments of a fork are opened and counted once, then cached, and [`read`](/bonsai/part-1/doc/bonsai/storage/manager/struct.StorageManager.html#method.read) checks that a block exists before reading it at its offset.
 
 # Putting it all together
 
@@ -491,7 +493,7 @@ smgr.read(block, &mut page).unwrap();
 let validated = page.try_validated_for_block(block.block_number).unwrap();
 ```
 
-[`tests/storage_manager.rs`](https://github.com/thenlevy/bonzai/blob/1c543bb6beeb1c82a296bfe8c3fa7f712f560db1/tests/storage_manager.rs) runs this on the cluster built by `make-db.sh`: every block of every fork in its `postgres` database reads back identical to the file and validates, and reading one block past the end fails.
+[`tests/storage_manager.rs`](https://github.com/thenlevy/bonsai/blob/1c543bb6beeb1c82a296bfe8c3fa7f712f560db1/tests/storage_manager.rs) runs this on the cluster built by `make-db.sh`: every block of every fork in its `postgres` database reads back identical to the file and validates, and reading one block past the end fails.
 
 # What's next
 
