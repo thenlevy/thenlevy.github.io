@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["HEADER_SIZE_BYTES","MAXIMUM_ALIGNOF_BYTES","PAGE_LAYOUT_VERSION"],"enum":["InvalidHeader","PageValidationError"],"struct":["Header","Page","PageFlags","PageOffset","PageWithValidatedHeader","SealedValidatedPage"]};

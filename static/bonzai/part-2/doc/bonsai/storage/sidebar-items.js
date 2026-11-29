@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BLCKSZ_BYTES"],"mod":["buffer","checksum","item","manager","page"],"struct":["BlockCount","BlockNumber"]};

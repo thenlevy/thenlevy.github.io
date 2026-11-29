@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["heap","storage"],"struct":["TransactionId","XLogRecPtr"]};

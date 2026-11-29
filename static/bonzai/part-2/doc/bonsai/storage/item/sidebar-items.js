@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["LINE_POINTER_SIZE_BYTES","TID_SIZE_BYTES"],"enum":["LinePointer"],"struct":["InvalidItemError","Item","LinePointerNumber","Tid"]};
