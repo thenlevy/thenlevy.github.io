@@ -11,17 +11,17 @@ In this post, we look at the rest of the page to understand the details of how r
 
 # Rows and tuples
 
-Postgres features a _lock-free_ concurrency mechanism: It allows concurrent queries to read and write to the same table without waiting for each other, and it does so while also guaranteeing that a given transaction never sees an update made by another, non-committed transaction.
-It achives this by using a concurrency method called _MVCC_ (for [multiversion concurrency control](https://www.postgresql.org/docs/current/mvcc-intro.html)): several versions of the same row coexist, and a given transaction only sees the versions that were committed before it started.
+Postgres lets concurrent queries read and write the same table without readers and writers waiting for each other (two transactions that update the same row still do), and it does so while also guaranteeing that a given transaction never sees an update made by another, uncommitted transaction.
+It achieves this by using a concurrency method called _MVCC_ (for [multiversion concurrency control](https://www.postgresql.org/docs/current/mvcc-intro.html)): several versions of the same row coexist, and a given query only sees the versions that were committed before it started (or before its transaction started, depending on the [isolation level](https://www.postgresql.org/docs/current/transaction-iso.html)), plus the changes made by its own transaction.
 
 We will dive into the details of how MVCC works in future posts. For now, we only need to understand that what is stored in a page are _row versions_, also called _tuples_.
-In this post we write a version of bonsai that can only handle scenario where only one version of each row exist. We will progressively lift this restriction in the later posts as we go into the details of how MVCC works and implement it in bonsai.
+In this post we write a version of `bonsai` that can only handle scenarios where a single version of each row exists. We will progressively lift this restriction in later posts as we go into the details of how MVCC works and implement it in `bonsai`.
 
 # A page at a glance
 
 The previous post gave [the layout of a page]({{< relref "/posts/bonsai_1#anatomy-of-a-page-pr-1" >}}): a header, an array of line pointers that grows forward, and tuples that are added from the end of the page.
 Postgres designates a tuple by its _TID_ (tuple identifier), a pair of numbers such as `(0,2)`: a block number, then the number of a line pointer in the page of that block, counting from 1.
-Here is where the TID `(0,2)` leads in the only page of `t2`, which has three line pointers (`lp`) and three tuples:
+Here is where the TID `(0,2)` leads in the only page of `t2`, a table that we will create in the next section, which has three line pointers (`lp`) and three tuples:
 
 ```text
                     TID (0,2): block number 0, line pointer number 2
@@ -42,7 +42,7 @@ A page is read in three steps, which are the next three sections of this post:
 
 1. [**Line pointers**](#line-pointers-and-tids) say where the tuples are: each one gives the position and the length of one tuple. A TID leads to a line pointer, and never directly to the bytes of the tuple.
 2. [**A tuple**](#anatomy-of-a-tuple-pr-3) starts with a header, which records the transaction that inserted the tuple, the one that deleted it if there is one, and the number of columns. A bitmap that says which columns are NULL follows when it is needed.
-3. [**The columns**](#from-a-tuple-to-a-row-pr-3) come last: their values are stored one after the other, and nothing in the tuple gives their names or their types.
+3. [**The columns**](#from-a-tuple-to-a-row) come last: their values are stored one after the other, and nothing in the tuple gives their names or their types.
 
 [Scanning a table](#scanning-a-table-pr-3) is then a loop over the pages of the table, and over the line pointers of each page.
 
@@ -51,7 +51,7 @@ A page is read in three steps, which are the next three sections of this post:
 ## The line pointer array
 
 Let's introduce a new table, `t2`, which adds a non-nullable column to the table of the previous post.
-This will later allow us to illustrate how tupple headers encodes the information required to handle nullable columns.
+With a NULL in `payload`, it will let us see how tuple headers encode NULLs, and how the column that follows a NULL is stored.
 
 ```sql
 CREATE TABLE t2 (
@@ -75,7 +75,7 @@ Let's now look at the first lines of a hexdump of `t2`:
 ```
 
 The first 24 bytes are the header, which we learned to read in the previous post.
-The bytes that follow, up to `pd_lower`, are the line pointer array: There are three line pointers: `c8 9f 68 00`, `98 9f 5a 00` and `a8 9e e0 01`.
+The bytes that follow, up to `pd_lower`, are the line pointer array: there are three line pointers: `c8 9f 68 00`, `98 9f 5a 00` and `a8 9e e0 01`.
 Postgres can decode them for us, with the `heap_page_items` function of the [`pageinspect`](https://www.postgresql.org/docs/current/pageinspect.html) extension (installed with `CREATE EXTENSION pageinspect;`):
 
 ```text
@@ -128,11 +128,11 @@ The second one gets 48 bytes for its 45, and starts at 8136 − 48 = 8088.
 The third one needs no rounding, and its 240 bytes start at 8088 − 240 = 7848.
 The zero bytes that follow the first two tuples in the hexdump are this rounding, and `lp_len` does not count them.
 
-A page fills from both ends allowing both the array of pointers and the tuple registry to grow as tuples are inserted.
+A page fills from both ends, which lets both the array of line pointers and the tuples grow into the same free space.
 
 ## TIDs
 
-By selecting the `ctid` column, we can see in which tuple does the version of the row returned by the query live.
+The `ctid` column tells us where the row version returned by the query is stored:
 
 ```text
 bonsai=# SELECT ctid, id, payload FROM t2;
@@ -147,7 +147,30 @@ bonsai=# SELECT ctid, id, payload FROM t2;
 A `ctid` is a TID: the address of a tuple.
 It is made of a block number and a _line pointer number_: the position of a line pointer in the array of that block's page, counting from 1.
 Notably, a TID holds no position in bytes: it selects a line pointer, and the line pointer gives the bytes.
-This indirection lets Postgres [move tuples inside a page](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/storage/bufpage.h#L63-L69) without changing their addresses. Which in turns allow Postgres to update a row without touching the index entries that point to it, thus avoiding a write in the pages of the index.
+This indirection lets Postgres [move tuples inside a page](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/storage/bufpage.h#L63-L69) without changing their addresses, and thus without touching the index entries that point to them.
+It also makes [heap-only tuples](https://www.postgresql.org/docs/current/storage-hot.html) possible: when an update changes no indexed column and the new version fits in the same page, the existing index entries can keep pointing to the same line pointer.
+
+When a TID is stored on disk (in an index entry or, as we will see below, in the header of a tuple), it takes 6 bytes: the block number, as two 16-bit halves with the high half first, then the line pointer number.
+Postgres [declares `ItemPointerData` this way](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/storage/itemptr.h#L20-L47) so that it needs only 2-byte alignment, and no padding:
+
+```rust
+pub struct Tid {
+    pub block_number: BlockNumber,
+    pub line_pointer_number: LinePointerNumber,
+}
+
+impl Tid {
+    pub fn from_bytes(bytes: &[u8; TID_SIZE_BYTES]) -> Option<Self> {
+        let half = |i: usize| u32::from(u16::from_le_bytes([bytes[i], bytes[i + 1]]));
+        Some(Tid {
+            block_number: BlockNumber((half(0) << 16) | half(2)),
+            line_pointer_number: LinePointerNumber(NonZeroU16::new(u16::from_le_bytes([
+                bytes[4], bytes[5],
+            ]))?),
+        })
+    }
+}
+```
 
 ## The four states of a line pointer
 
@@ -160,8 +183,8 @@ This indirection lets Postgres [move tuples inside a page](https://github.com/po
 |          3 | `LP_DEAD`     | Nothing: the tuple is gone, but indexes may still hold the TID, so the line pointer cannot be reused yet |
 |          0 | `LP_UNUSED`   | Nothing: nobody holds the TID any more, and the next insert can reuse the line pointer                   |
 
-For now, we only deal with the `LP_NORMAL` variant:
-The other three can only show up after update and deletions.
+For now, we only deal with the `LP_NORMAL` variant.
+The other three can only show up after updates, deletions or rolled-back inserts.
 
 Note that these states do not say whether a query can see a row: that is decided from the header of the tuple.
 Every tuple that some transaction may still need has a normal line pointer.
@@ -208,28 +231,6 @@ impl From<u32> for LinePointer {
 }
 ```
 
-When a TID is stored on disk (in an index entry or, as we will see below, in the header of a tuple), it takes 6 bytes: the block number, as two 16-bit halves with the high half first, then the line pointer number.
-Postgres [declares `ItemPointerData` this way](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/storage/itemptr.h#L20-L47) so that it needs only 2-byte alignment, and no padding:
-
-```rust
-pub struct Tid {
-    pub block_number: BlockNumber,
-    pub line_pointer_number: LinePointerNumber,
-}
-
-impl Tid {
-    pub fn from_bytes(bytes: &[u8; TID_SIZE_BYTES]) -> Option<Self> {
-        let half = |i: usize| u32::from(u16::from_le_bytes([bytes[i], bytes[i + 1]]));
-        Some(Tid {
-            block_number: BlockNumber((half(0) << 16) | half(2)),
-            line_pointer_number: LinePointerNumber(NonZeroU16::new(u16::from_le_bytes([
-                bytes[4], bytes[5],
-            ]))?),
-        })
-    }
-}
-```
-
 Finally, a page gives access to its line pointers with [`max_line_pointer_number`](/bonsai/part-2/doc/bonsai/storage/page/struct.Page.html#method.max_line_pointer_number) and [`line_pointer`](/bonsai/part-2/doc/bonsai/storage/page/struct.Page.html#method.line_pointer), the counterparts of Postgres's [`PageGetMaxOffsetNumber`](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/storage/bufpage.h#L387-L405) and [`PageGetItemId`](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/storage/bufpage.h#L264-L272): the array is made of the bytes between the header and `pd_lower`, and a page that was never initialized, which is all zeros, has none.
 The counterpart of [`PageGetItem`](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/storage/bufpage.h#L370-L385) is [`item`](/bonsai/part-2/doc/bonsai/storage/page/struct.PageWithValidatedHeader.html#method.item), which returns the bytes that a normal line pointer designates, after checking that they lie between `pd_upper` and `pd_special`, where tuples live.
 At this level, these bytes are only an [`Item`](/bonsai/part-2/doc/bonsai/storage/item/struct.Item.html): nothing here knows what a tuple is, and B-tree pages will store their index entries behind the same line pointers.
@@ -272,7 +273,7 @@ Here is how the first 24 bytes of our tuple map to its fields (offsets are count
 
 In a few words:
 
-- `t_xmin` is the ID of the transaction that inserted the tuple, and `t_xmax` the ID of the one that deleted or locked it, 0 meaning that there is none. These two fields are what makes several versions of a row possible, and the next posts are about them.
+- `t_xmin` is the ID of the transaction that inserted the tuple, and `t_xmax` the ID of the one that deleted or locked it, 0 meaning that there is none. These two fields are what make several versions of a row possible.
 - `t_cid` numbers, inside its transaction, the command that inserted or deleted the tuple.
 - `t_ctid` is the TID of the tuple itself, or of its newer version once an `UPDATE` has written one. It links a version to the next one, and it is not where the `ctid` column comes from.
 - `t_infomask2` holds the number of columns of the tuple in its low 11 bits, and three flags.
@@ -286,30 +287,9 @@ In a few words:
 | `HEAP_XMIN_COMMITTED` | `0x0100` | Hint bit: the inserting transaction committed                  |
 | `HEAP_XMAX_INVALID`   | `0x0800` | Hint bit: there is no deletion to take into account            |
 
-Let's compare with what `pageinspect` reads (it calls `t_cid` `t_field3`, because these 4 bytes had another use for the `VACUUM FULL` of Postgres 8.4 and earlier):
-
-```text
-bonsai=# SELECT lp, t_xmin, t_xmax, t_field3, t_ctid, t_infomask2, t_infomask, t_hoff, t_bits
-bonsai-# FROM heap_page_items(get_raw_page('t2', 0));
- lp | t_xmin | t_xmax | t_field3 | t_ctid | t_infomask2 | t_infomask | t_hoff |  t_bits
-----+--------+--------+----------+--------+-------------+------------+--------+----------
-  1 |    742 |      0 |        0 | (0,1)  |           3 |       2306 |     24 |
-  2 |    742 |      0 |        0 | (0,2)  |           3 |       2307 |     24 | 10100000
-  3 |    742 |      0 |        0 | (0,3)  |           3 |       2306 |     24 |
-(3 rows)
-```
-
-For our first tuple, everything matches except `t_infomask`: the file says `0x0802`, which is 2050, and `pageinspect` says 2306, which is `0x0902`.
-The difference is `HEAP_XMIN_COMMITTED`, and nothing is wrong.
-To answer the `SELECT` of the previous section, Postgres had to find out whether transaction 742 had committed, and it cached the answer in the header of each tuple as a hint bit.
-These are the "reads that write" of the previous post.
-The bit was set in the copy of the page that lives in Postgres's memory, which is the one `get_raw_page` reads, and it will reach the file with the next checkpoint.
-
-Keep these hint bits in mind: our scan will depend on them.
-
 ## The null bitmap
 
-The second tuple, `(2, NULL, 'after a NULL')`, stands out in this output: its `t_infomask` has one more bit, and its `t_bits` is not empty.
+The second tuple, `(2, NULL, 'after a NULL')`, is the only one with a NULL: its `t_infomask` has one more bit set, and a null bitmap follows its fixed header.
 It starts at offset 8088 (`0x1f98`), and here is the end of its header, with offsets counted from the start of the tuple:
 
 | Offset | Field        | Bytes   | Value                           |
@@ -318,7 +298,7 @@ It starts at offset 8088 (`0x1f98`), and here is the end of its header, with off
 |     22 | `t_hoff`     | `18`    | 24                              |
 |     23 | null bitmap  | `05`    | `0b0000_0101`                   |
 
-- The _null bitmap_ has one bit per column, the first column in the lowest bit, and a bit set to 1 means that the column is **not** NULL. Here, columns 1 and 3 are present, and column 2 is NULL. `pageinspect` prints the lowest bit first, hence `10100000`.
+- The _null bitmap_ has one bit per column, the first column in the lowest bit, and a bit set to 1 means that the column is **not** NULL. Here, columns 1 and 3 are present, and column 2 is NULL. `pageinspect` shows the bitmap in its `t_bits` column with the lowest bit first, as `10100000`.
 - The bitmap is only there when the tuple has a NULL. The other two tuples have none, so `HEAP_HASNULL` is not set in their `t_infomask`, and their byte 23 is padding.
 - `t_hoff` is still 24, because a bitmap for up to eight columns fits in byte 23. A ninth column would push `t_hoff` to 32.
 
@@ -364,7 +344,7 @@ The null bitmap is only there when `HEAP_HASNULL` is set, with one bit per colum
 A [`TupleError`](/bonsai/part-2/doc/bonsai/heap/tuple/enum.TupleError.html) describes a tuple that is invalid, with one exception: its variant `Unimplemented` is for tuples that Postgres reads without trouble, and that `bonsai` cannot read yet.
 This is a rule for the whole series: when `bonsai` meets something that it cannot interpret yet, it fails instead of guessing.
 
-# From a tuple to a row ([PR #3](https://github.com/thenlevy/bonsai/pull/3))
+# From a tuple to a row
 
 ## What a tuple does not say
 
@@ -441,7 +421,7 @@ On a little-endian machine (the [comment in varatt.h](https://github.com/postgre
 Postgres only compresses a value or moves it out of the row (this is [TOAST](https://www.postgresql.org/docs/current/storage-toast.html)) when the row exceeds about 2 KB.
 Our rows stay far below, and `bonsai` refuses these two forms for now.
 
-As for alignment: an `int8` starts at a multiple of 8, a 4-byte header starts at a multiple of 4, after zero bytes of padding, and a 1-byte header starts anywhere.
+As for alignment: an `int8` starts at a multiple of 8, a 4-byte header starts at a multiple of 4, after padding bytes set to zero, and a 1-byte header starts anywhere.
 These offsets are counted from the start of the columns, but values end up aligned in the page as well, since `t_hoff` and the position of the tuple in the page are both multiples of 8.
 
 This leaves one question: after `ab`, how does a reader know that it must skip a byte, when it cannot know yet which form of header comes next?
@@ -452,11 +432,6 @@ In Postgres, this is [`att_align_pointer`](https://github.com/postgres/postgres/
 
 Note that the offset alone would not be enough to decide: at an offset that is not a multiple of 4, both forms are possible, and they call for opposite actions.
 Our first and third tuples are exactly these two cases: `0d` at offset 22, read in place, and `00` at offset 11, skipped.
-
-{{< callout type="note" icon="🔤" title="text or varchar?" >}}
-Both are stored in exactly the same way.
-`varchar(n)` only adds a length check when a value is written, and the limit is kept in the catalog, not in the page.
-{{< /callout >}}
 
 ## Deforming a tuple
 
@@ -680,7 +655,7 @@ impl<'a> SeqScan<'a> {
 Here is how this compares with a sequential scan in Postgres:
 
 - **The blocks are counted once**, when the scan starts (in `SeqScan::new`), and blocks added to the table afterwards are not read. Postgres [does the same](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/backend/access/heap/heapam.c#L366-L383): a scan must not return tuples that were inserted after it started anyway.
-- **The scan holds a page and a line pointer number**, not a TID: it keeps its page pinned while it walks the line pointers, instead of fetching it again for each tuple. Postgres's scan state has [the same fields](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/access/heapam.h#L68-L73): `rs_cbuf` and `rs_cblock` for the page, `rs_coffset` for the line pointer number.
+- **The scan holds a page and a line pointer number**, not a TID: it keeps its page pinned while it walks the line pointers, instead of fetching it again for each tuple. Postgres's scan state has [the same fields](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/include/access/heapam.h#L68-L73): `rs_cbuf` and `rs_cblock` for the page, `rs_coffset` for the line pointer number. Most of its scans go one step further, though: they work in _page-at-a-time_ mode, which first collects all the visible tuples of a page, then returns them one by one.
 - **Pages of zeros are skipped.** Extending a table can leave such pages behind, as we saw in the previous post, and they have no line pointers.
 - **Line pointers that are not normal are skipped**, as [in Postgres](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/backend/access/heap/heapam.c#L1009-L1015): they hold no tuple.
 - **Tuples that are not marked as live rows are refused.** This is where we part from Postgres, which decides whether a tuple is a row for the running query by looking at the transactions in `t_xmin` and `t_xmax`, and by asking its commit log whether they committed. `bonsai` does not read the commit log yet, but the hint bits cache its answers in the tuple. With both `HEAP_XMIN_COMMITTED` and `HEAP_XMAX_INVALID`, the tuple was inserted by a transaction that committed, and nothing deleted it: once no transaction is running, it is a row for everybody. Anything else makes the scan fail with `UnsupportedVisibility`.
@@ -753,7 +728,8 @@ error: Tuple { tid: Tid { block_number: BlockNumber(0), line_pointer_number: Lin
 ```
 
 2050 is `0x0802`, the `t_infomask` we saw in the hexdump: `HEAP_XMIN_COMMITTED` is missing.
-Our `SELECT` did set this hint bit, but in Postgres's memory: `pageinspect` showed it there, and the file is still what it was after the insert.
+This is a hint bit: the first query that reads a tuple looks up in the commit log whether the inserting transaction committed, and caches the answer in the header of the tuple (these are the "reads that write" of the previous post).
+Our `SELECT` did set it, but only in the copy of the page that lives in Postgres's memory: the file is still what it was after the insert.
 (If your first run already returns the rows, Postgres has written the page on its own in the meantime: it runs a checkpoint every five minutes by default.)
 A `CHECKPOINT` sends the page to disk:
 
