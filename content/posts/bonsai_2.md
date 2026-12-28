@@ -437,7 +437,7 @@ Our first and third tuples are exactly these two cases: `0d` at offset 22, read 
 
 In Postgres, splitting a tuple into the values of its columns is called _deforming_ it: [`heap_deform_tuple`](https://github.com/postgres/postgres/blob/cab16d214bc5b70dd3514c5631ffa1f0acb3fed3/src/backend/access/common/heaptuple.c#L1236-L1366) does it, and `heap_form_tuple` does the opposite.
 `bonsai`'s [`deform`](/bonsai/part-2/doc/bonsai/heap/tuple/deform/fn.deform.html) reads the three columns of a `Row` one after the other, with a cursor that holds the index of the next column and the current offset in the bytes of the columns: [`Columns`](https://github.com/thenlevy/bonsai/blob/118d3014d07adb383bcdeaf745551ba642e58718/src/heap/tuple/deform.rs#L30-L164).
-Its method `next_is_null` reads the null bitmap, and `next_varlena` applies the rules we have just seen:
+Its method `next_is_null` reads the null bitmap, and `next_varlena` applies the rules we have just seen (shortened here, mostly by leaving out bounds checks):
 
 ```rust
 impl<'t, 'a> Columns<'t, 'a> {
@@ -467,54 +467,26 @@ impl<'t, 'a> Columns<'t, 'a> {
         // The header indicating the length may be 1 or 4 bytes long. This means that we need to
         // check the value of the current byte to determine whether we need to realign: We need to
         // realign if and only if the current byte is 0x00.
-        self.offset = if *self
-            .tuple
-            .columns_data
-            .get(self.offset)
-            .ok_or(TupleError::Truncated)?
-            == 0x00
-        {
-            self.offset.next_multiple_of(4)
-        } else {
-            self.offset
-        };
+        let current_byte = // ...
+        if current_byte == 0x00 {
+            self.offset = self.offset.next_multiple_of(4);
+        }
 
-        let first_byte = self
-            .tuple
-            .columns_data
-            .get(self.offset)
-            .ok_or(TupleError::Truncated)?;
+        let first_byte = // ...
 
         // See https://github.com/postgres/postgres/blob/master/src/include/varatt.h#L211-L223
         let (header_len, data_len) = match first_byte {
             0x01 => return Err(TupleError::Unimplemented(UnimplementedTuple::Toasted)),
             one_terminated @ x if x % 2 == 1 => (1, (one_terminated >> 1) as usize - 1),
             zero_terminated => {
-                if zero_terminated & 0x02 == 0x02 {
-                    return Err(TupleError::Unimplemented(UnimplementedTuple::Compressed));
-                } else {
-                    let bytes = self
-                        .tuple
-                        .columns_data
-                        .get(self.offset..self.offset + 4)
-                        .ok_or(TupleError::Truncated)?;
-                    let word = u32::from_le_bytes(bytes.try_into().unwrap());
-                    let len = ((word >> 2) as usize)
-                        .checked_sub(4)
-                        .ok_or(TupleError::Truncated)?;
-                    (4, len)
-                }
+                // ... (compressed values are refused, and `word` is the 32-bit integer)
+                let len = ((word >> 2) as usize)
+                    .checked_sub(4)
+                    .ok_or(TupleError::Truncated)?;
+                (4, len)
             }
         };
-        self.offset += header_len;
-
-        let data = self
-            .tuple
-            .columns_data
-            .get(self.offset..self.offset + data_len)
-            .ok_or(TupleError::Truncated)?;
-        self.offset = self.offset + data_len;
-        Ok(Some(data))
+        // ... (returns the `data_len` bytes that follow the header, and moves the offset past them)
     }
 }
 ```
@@ -564,6 +536,7 @@ The pool itself will get a post of its own.
 A sequential scan reads the pages of a heap one after the other, and follows every line pointer of every page.
 Our [`SeqScan`](/bonsai/part-2/doc/bonsai/heap/scan/struct.SeqScan.html) is an iterator that yields each row with its TID.
 A table is designated by its `relfilenode`, as in the previous post, since names will only come with the catalog.
+Here is the core of it, without the conversions between error types ([full source](https://github.com/thenlevy/bonsai/blob/118d3014d07adb383bcdeaf745551ba642e58718/src/heap/scan.rs#L51-L137)):
 
 ```rust
 pub struct SeqScan<'a> {
@@ -583,70 +556,36 @@ impl<'a> SeqScan<'a> {
     fn next_row(&mut self) -> Result<Option<(Tid, Row)>, ScanError> {
         loop {
             let Some((page, next)) = &mut self.current else {
-                if !self.block_count.contains(self.next_block_number) {
-                    return Ok(None);
-                }
-                let block = BlockIdentifier {
-                    fork: self.fork,
-                    block_number: self.next_block_number,
-                };
-                let page = self
-                    .buffers
-                    .validated_read(block)
-                    .map_err(ScanError::Read)?;
-                self.current = Some((page, LinePointerNumber(NonZeroU16::MIN)));
-                self.next_block_number.0 += 1;
+                // ... (reads the next block into `self.current`, or returns `None` after the last)
                 continue;
             };
-            let block_number = page.block().block_number;
-            let header_error = |error| ScanError::Header {
-                block_number,
-                error,
-            };
 
-            // We go to the next page if the current is empty (max_line_pointer_number is None) or
-            // if we have read it entirely (next > max_line_pointer_number).
-            let max_line_pointer_number = page.max_line_pointer_number().map_err(header_error)?;
+            // We go to the next page if the current page is empty (max_line_pointer_number is
+            // None) or if we have read it entirely (next > max_line_pointer_number).
+            let max_line_pointer_number = page.max_line_pointer_number()?;
             if max_line_pointer_number.is_none_or(|max| *next > max) {
                 self.current = None;
                 continue;
             }
 
-            let tid = Tid {
-                block_number,
-                line_pointer_number: *next,
-            };
-            next.0 = next.0.saturating_add(1);
-            let line_pointer = page
-                .line_pointer(tid.line_pointer_number)
-                .map_err(header_error)?;
+            // ... (`tid` is made of the block number and `next`, which then moves on by one)
 
             // A LinePointer::Redirect leads to a newer version in a HOT chain, which has a line
             // pointer of its own that the scan reaches anyway.
+            let line_pointer = page.line_pointer(tid.line_pointer_number)?;
             let Some(LinePointer::Normal { offset, len }) = line_pointer else {
                 continue;
             };
-            let page = page.with_validated_header().map_err(header_error)?;
-            let item = page
-                .item(offset, len)
-                .map_err(|error| ScanError::LinePointer { tid, error })?;
-
-            let tuple_error = |error| ScanError::Tuple { tid, error };
-            let tuple = item.try_into_heap_tuple().map_err(tuple_error)?;
+            let tuple = page.with_validated_header()?.item(offset, len)?.try_into_heap_tuple()?;
 
             // For now we only support cases where all tuples are live rows:
             // * All transactions have been committed
             // * There was no deletion or replacement of the row by a newer version
             let header = tuple.header();
             if !(header.xmin_committed() && header.xmax_invalid()) {
-                return Err(tuple_error(TupleError::Unimplemented(
-                    UnimplementedTuple::UnsupportedVisibility {
-                        infomask: header.infomask,
-                    },
-                )));
+                return Err(/* UnsupportedVisibility */);
             }
-            let row = deform(&tuple).map_err(tuple_error)?;
-            return Ok(Some((tid, row)));
+            return Ok(Some((tid, deform(&tuple)?)));
         }
     }
 }
