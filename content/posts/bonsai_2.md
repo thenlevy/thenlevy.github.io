@@ -1,6 +1,6 @@
 ---
 date: "2026-11-22T11:50:00+01:00"
-draft: true
+draft: false
 title: "`bonsai` Part II: How Postgres stores rows in a page"
 description: "Decoding line pointers, tuple headers and column values byte by byte, then scanning a Postgres table from its files in Rust."
 ---
